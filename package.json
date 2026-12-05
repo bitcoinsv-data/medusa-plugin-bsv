@@ -1,0 +1,101 @@
+{
+  "name": "@bitcoinsv-data/medusa-plugin-bsv",
+  "version": "1.0.0",
+  "description": "Accept Bitcoin SV (BSV) payments in Medusa v2, straight to the merchant's own wallet.",
+  "author": "BSV Data",
+  "license": "MIT",
+  "homepage": "https://github.com/bitcoinsv-data/medusa-plugin-bsv#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bitcoinsv-data/medusa-plugin-bsv.git"
+  },
+  "bugs": {
+    "url": "https://github.com/bitcoinsv-data/medusa-plugin-bsv/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    ".medusa/server",
+    "bin",
+    "CHANGELOG.md"
+  ],
+  "bin": {
+    "bsv-payment-addresses": "bin/print-addresses.js"
+  },
+  "exports": {
+    "./package.json": "./package.json",
+    "./providers/*": "./.medusa/server/src/providers/*/index.js",
+    "./.medusa/server/src/modules/*": "./.medusa/server/src/modules/*/index.js",
+    "./*": "./.medusa/server/src/*.js",
+    "./admin": {
+      "import": "./.medusa/server/src/admin/index.mjs",
+      "require": "./.medusa/server/src/admin/index.js",
+      "default": "./.medusa/server/src/admin/index.js"
+    }
+  },
+  "keywords": [
+    "medusa",
+    "medusa-v2",
+    "medusa-plugin",
+    "medusa-plugin-integration",
+    "medusa-plugin-payment",
+    "payment-provider",
+    "bsv",
+    "bitcoin-sv",
+    "payment"
+  ],
+  "scripts": {
+    "build": "medusa plugin:build",
+    "dev": "medusa plugin:develop",
+    "lint": "medusa lint",
+    "test": "jest",
+    "prepublishOnly": "medusa plugin:build"
+  },
+  "dependencies": {
+    "@bsv/sdk": "4.2.1"
+  },
+  "devDependencies": {
+    "@medusajs/admin-sdk": "2.23.1",
+    "@medusajs/cli": "2.23.1",
+    "@medusajs/eslint-plugin": "2.23.1",
+    "@medusajs/framework": "2.23.1",
+    "@medusajs/icons": "2.23.1",
+    "@medusajs/medusa": "2.23.1",
+    "@medusajs/test-utils": "2.23.1",
+    "@medusajs/ui": "4.3.1",
+    "@swc/core": "^1.7.28",
+    "@swc/jest": "^0.2.36",
+    "@types/jest": "^29.5.12",
+    "@types/node": "^20.0.0",
+    "@types/pg": "^8.11.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@types/ws": "^8.18.2",
+    "ajv": "^8.20.0",
+    "eslint": "^9.0.0",
+    "jest": "^29.7.0",
+    "jiti": "^2.0.0",
+    "pg": "^8.13.0",
+    "prop-types": "^15.8.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.6.2",
+    "vite": "^8.3.8",
+    "ws": "^8.23.1",
+    "yalc": "^1.0.0-pre.53"
+  },
+  "peerDependencies": {
+    "@medusajs/admin-sdk": "^2.23.1",
+    "@medusajs/cli": "^2.23.1",
+    "@medusajs/framework": "^2.23.1",
+    "@medusajs/icons": "^2.23.1",
+    "@medusajs/medusa": "^2.23.1",
+    "@medusajs/test-utils": "^2.23.1",
+    "@medusajs/ui": "^4.3.0"
+  },
+  "engines": {
+    "node": ">=22.22.0"
+  }
+}
