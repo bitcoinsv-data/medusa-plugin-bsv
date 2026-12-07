@@ -6,8 +6,15 @@ import {
   storeFor,
 } from "../../../modules/bsv-payment/store"
 
+/** What a job, route or subscriber container offers: modules by name. */
+export interface AppContainer {
+  resolve(key: string): unknown
+}
+
 interface Runtime {
   connection?: Connection
+  /** The first full container this process sees, for the event bus and the notification module. */
+  app?: AppContainer
 }
 
 // One runtime per process, even if Medusa loads the provider, the job and the
@@ -42,6 +49,15 @@ export function bindContainer(container: unknown): void {
     [key: string]: unknown
   }
 
+  try {
+    // A provider's cradle throws on a missing key, so it never gets here.
+    if (typeof source.resolve === "function") {
+      runtime().app ??= source as AppContainer
+    }
+  } catch {
+    // Not a container that can resolve modules.
+  }
+
   for (const read of [
     () => source[PG_CONNECTION],
     () => source.resolve(PG_CONNECTION),
@@ -69,4 +85,9 @@ export function sharedStore(): BsvStore {
 
 export function hasConnection(): boolean {
   return runtime().connection !== undefined
+}
+
+/** A container that can resolve Medusa's modules, once a job, route or subscriber has run in this process. */
+export function appContainer(): AppContainer | undefined {
+  return runtime().app
 }

@@ -385,8 +385,8 @@ describe("PaymentChecker", () => {
         expect(ledger.find((item) => item.txid === "txC")).toEqual(
           expect.objectContaining({ kind: "counted", block_height: 999 })
         )
-        expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("(txB:0) on"))
-        expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("recorded for manual reconciliation"))
+        expect(logger.error).toHaveBeenCalledWith(expect.stringContaining("(txB:0) on"))
+        expect(logger.error).toHaveBeenCalledWith(expect.stringContaining("recorded for manual reconciliation"))
       })
 
       it("alone, it waits, keeps its height, and the log says the services no longer list it", async () => {
@@ -577,7 +577,7 @@ describe("PaymentChecker", () => {
 
     expect(outputs.find((item) => item.id === "tx2:0")!.kind).toBe("late")
     expect((await store.listByKey("payses_1"))[0].paid_satoshis).toBe(100_000)
-    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("after it was settled or canceled"))
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining("after it was settled or canceled"))
   })
 
   it("records a payment to a canceled address as late", async () => {

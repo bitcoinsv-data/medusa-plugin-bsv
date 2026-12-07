@@ -1,4 +1,5 @@
-import { MedusaError } from "@medusajs/framework/utils"
+import { MedusaContainer } from "@medusajs/framework/types"
+import { ContainerRegistrationKeys, MedusaError } from "@medusajs/framework/utils"
 
 import { BsvOptions, PriceProviderName, RestChainProviderName } from "../types"
 import { electrumUrlProblem } from "../utils/chain/electrum-client"
@@ -9,7 +10,7 @@ const DEFAULT_PRICE_LOCK_SECONDS = 600
 const MIN_PRICE_LOCK_SECONDS = 300
 const MAX_PRICE_LOCK_SECONDS = 1800
 const DEFAULT_UNDERPAYMENT_TOLERANCE = 0
-const DEFAULT_OVERPAYMENT_TOLERANCE = 0.05
+const DEFAULT_OVERPAYMENT_TOLERANCE = 0
 const DEFAULT_WATCH_DAYS = 7
 export const DEFAULT_ELECTRUM_SERVERS = ["wss://sv2.satoshi.io:50004"]
 export const DEFAULT_MAX_SUBSCRIPTIONS = 1000
@@ -34,12 +35,40 @@ export function settingsFor(options: BsvOptions): Settings {
       MAX_PRICE_LOCK_SECONDS,
       Math.max(MIN_PRICE_LOCK_SECONDS, configured)
     ),
+    // paymentTolerance is a percent; the code works on the fraction. The
+    // deprecated underpaymentTolerance is already a fraction.
     underpaymentTolerance:
-      options.underpaymentTolerance ?? DEFAULT_UNDERPAYMENT_TOLERANCE,
+      options.paymentTolerance !== undefined
+        ? options.paymentTolerance / 100
+        : (options.underpaymentTolerance ?? DEFAULT_UNDERPAYMENT_TOLERANCE),
     overpaymentTolerance:
       options.overpaymentTolerance ?? DEFAULT_OVERPAYMENT_TOLERANCE,
     watchDays: options.watchDays ?? DEFAULT_WATCH_DAYS,
   }
+}
+
+/**
+ * The warning logged once at start when the deprecated fraction option is
+ * used, or undefined. Medusa keeps deprecated code working until a major
+ * release.
+ */
+export function deprecationWarning(options: BsvOptions): string | undefined {
+  const value = options.underpaymentTolerance
+
+  if (value === undefined || options.paymentTolerance !== undefined) {
+    return undefined
+  }
+
+  const percent = Number((value * 100).toFixed(8))
+
+  return `The BSV provider option underpaymentTolerance is deprecated and will be removed in 2.0.0. Your value ${value} lets ${percent} % of an order go unpaid. Use paymentTolerance, in percent (for example 1 for 1 %).`
+}
+
+/** A watch window shorter than about an hour ends before a payment has 6 confirmations. */
+export function watchDaysWarning(options: BsvOptions): string | undefined {
+  return typeof options.watchDays === "number" && options.watchDays * 24 < 1
+    ? "The BSV provider option watchDays is shorter than 1 hour. Payments are watched to 6 confirmations only inside that window, so it ends before they get there. Use at least 1 day."
+    : undefined
 }
 
 /** The ElectrumR live line as configured: off, or the servers and the most addresses followed. */
@@ -165,6 +194,23 @@ export function validateOptions(options: BsvOptions): void {
     invalid("The BSV provider's confirmations option must be 1 or 2")
   }
 
+  if (options.paymentTolerance !== undefined) {
+    if (options.underpaymentTolerance !== undefined) {
+      invalid(
+        "Set only one of paymentTolerance and underpaymentTolerance in the BSV provider's options. underpaymentTolerance is deprecated: keep paymentTolerance, in percent"
+      )
+    }
+
+    if (
+      typeof options.paymentTolerance !== "number" ||
+      !Number.isFinite(options.paymentTolerance) ||
+      options.paymentTolerance < 0 ||
+      options.paymentTolerance > 100
+    ) {
+      invalid("The BSV provider's paymentTolerance option must be a percent between 0 and 100")
+    }
+  }
+
   for (const key of ["underpaymentTolerance", "overpaymentTolerance"] as const) {
     const value = options[key]
 
@@ -204,4 +250,58 @@ export function validateOptions(options: BsvOptions): void {
     }
   }
   validateServices("priceProviders", options.priceProviders, PRICE_NAMES)
+}
+
+export interface BsvProviderConfig {
+  /** `bsv_<id>`, the name Medusa gives the provider in webhook events. */
+  hookName: string
+  options: BsvOptions
+}
+
+/** The store's BSV providers: each entry of the payment module's `providers` that resolves to this package. */
+export function bsvProviders(container: MedusaContainer): BsvProviderConfig[] {
+  let config: { modules?: unknown } | undefined
+
+  try {
+    config = container.resolve<{ modules?: unknown }>(
+      ContainerRegistrationKeys.CONFIG_MODULE
+    )
+  } catch {
+    return []
+  }
+
+  const modules = config?.modules
+  const entries = Array.isArray(modules)
+    ? modules
+    : Object.values((modules ?? {}) as Record<string, unknown>)
+  const found: BsvProviderConfig[] = []
+
+  for (const entry of entries) {
+    const providers = (entry as { options?: { providers?: unknown } } | null)
+      ?.options?.providers
+
+    if (!Array.isArray(providers)) {
+      continue
+    }
+
+    for (const provider of providers as {
+      resolve?: unknown
+      id?: unknown
+      options?: BsvOptions
+    }[]) {
+      if (
+        typeof provider?.resolve !== "string" ||
+        !provider.resolve.includes("medusa-plugin-bsv") ||
+        !provider.options?.xpub
+      ) {
+        continue
+      }
+
+      const id = typeof provider.id === "string" && provider.id ? provider.id : "bsv"
+
+      found.push({ hookName: `bsv_${id}`, options: provider.options })
+    }
+  }
+
+  return found
 }

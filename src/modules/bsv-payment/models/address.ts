@@ -42,6 +42,12 @@ const BsvPaymentAddress = model
     last_emitted_at: model.dateTime().nullable(),
     observed_at: model.dateTime().nullable(),
     requote_pending: model.boolean().default(false),
+
+    // Watch of a captured payment until 6 confirmations, and the invalid flag.
+    last_watch_at: model.dateTime().nullable(),
+    watch_done_at: model.dateTime().nullable(),
+    missing_reads: model.number().default(0),
+    invalid_at: model.dateTime().nullable(),
   })
   .indexes([
     { on: ["xpub_id", "derivation_index"], unique: true },

@@ -179,7 +179,7 @@ export class ElectrumService implements ChainService {
    * `blockchain.transaction.get` each, never from what was read before. A
    * transaction the server does not know or cannot decode is left out.
    */
-  async readTransactions(txids: string[]): Promise<TxFact[]> {
+  async readTransactions(txids: string[], notFound?: Set<string>): Promise<TxFact[]> {
     const client = await this.link()
     const facts: TxFact[] = []
 
@@ -193,6 +193,14 @@ export class ElectrumService implements ChainService {
       )
 
       outcomes.forEach((outcome, position) => {
+        if (outcome.status === "rejected") {
+          const error = outcome.reason as ElectrumError
+
+          if (error.kind === "server" && /No such (mempool or blockchain )?transaction/i.test(error.message)) {
+            notFound?.add(chunk[position])
+          }
+        }
+
         const fact =
           outcome.status === "fulfilled" ? factFrom(chunk[position], outcome.value) : undefined
 

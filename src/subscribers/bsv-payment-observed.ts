@@ -44,8 +44,17 @@ export default async function bsvPaymentObservedHandler({
 
   if (sessionId) {
     switch (processed.action) {
-      case PaymentActions.AUTHORIZED:
       case PaymentActions.SUCCESSFUL:
+        // A payment Medusa already captured needs nothing more: running the
+        // workflow again would only send `payment.captured` a second time (for
+        // example when a payment turns invalid, or is cleared) and hold the cart lock.
+        if (await alreadyCaptured(container, sessionId)) {
+          break
+        }
+
+        await workflowEngine.run(processPaymentWorkflowId, { input: processed })
+        break
+      case PaymentActions.AUTHORIZED:
         await workflowEngine.run(processPaymentWorkflowId, { input: processed })
         break
       case PaymentActions.PENDING_AUTHORIZATION: {
@@ -70,6 +79,21 @@ export default async function bsvPaymentObservedHandler({
       await store!.updateAddress(address, { applied_seq: observed })
     }
   }
+}
+
+/** Whether Medusa's payment for the session exists and was captured. */
+async function alreadyCaptured(
+  container: SubscriberArgs["container"],
+  sessionId: string
+): Promise<boolean> {
+  const query = container.resolve(ContainerRegistrationKeys.QUERY)
+  const { data: payments } = await query.graph({
+    entity: "payment",
+    fields: ["id", "captured_at"],
+    filters: { payment_session_id: sessionId },
+  })
+
+  return Boolean(payments[0]?.captured_at)
 }
 
 /** The session's cart, or nothing if it already has an order. */

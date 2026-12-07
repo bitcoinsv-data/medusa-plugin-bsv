@@ -292,7 +292,7 @@ describe("money safety", () => {
     const dust = (await store.listOutputs([A0])).find((output) => output.txid === "dust")!
 
     expect(dust.kind).toBe("late")
-    expect(job.logger.warn).toHaveBeenCalledWith(expect.stringContaining("dust:0"))
+    expect(job.logger.error).toHaveBeenCalledWith(expect.stringContaining("dust:0"))
     expect((await store.getAddress(A0))!.paid_satoshis).toBe(100_000)
   })
 

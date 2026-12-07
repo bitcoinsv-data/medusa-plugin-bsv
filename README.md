@@ -97,8 +97,9 @@ Prices come from the data services in the currency of the region: USD, EUR, GBP,
 
 - `confirmations` (`1` or `2`, default `2`): block confirmations needed before an order is paid. `1` takes about 10 minutes, `2` about 20 minutes. A payment is never taken before it is in a block: an unconfirmed payment can still be dropped or double-spent, so `0` is not accepted.
 - `priceLockSeconds` (default `600`): how long the BSV quote stays valid, from 300 to 1800.
-- `underpaymentTolerance` (default `0`): how much of a shortfall still counts as paid. `0.01` is 1%.
-- `overpaymentTolerance` (default `0.05`): how much excess is allowed before the order is flagged as overpaid.
+- `paymentTolerance` (percent from `0` to `100`, default `0`): how much of the order may be missing and still count as paid. `1` allows a 1 % shortfall. It has the same meaning as the `paymentTolerance` setting of BTCPay Server.
+- `underpaymentTolerance` (deprecated, a fraction, default `0`): the old form of `paymentTolerance`, where `0.01` is 1 %. It keeps working when `paymentTolerance` is not set, and the server log says once at start that it will be removed in 2.0.0, with the share of an order your value lets go unpaid. Setting both is an error.
+- `overpaymentTolerance` (a fraction, default `0`): how much excess is allowed before the order is flagged as overpaid. With `0`, any excess shows the **Overpaid** flag, as BTCPay Server does ("Paid over"). Set it, for example to `0.01`, to ignore a small excess.
 - `chainProviders` (default `["whatsonchain", "bananablocks", "bitails"]`): the data services that read the chain, in the order they are tried. The list needs at least two different services, because capture needs two. An entry can be a name, or an object with `name` and, for a paid plan, `apiKey` and `limits` (`perSecond`, `perMinute`, `perDay`). `baseUrl` points a service at another address, for testing.
 - `electrum` (default `{ servers: ["wss://sv2.satoshi.io:50004"], maxSubscriptions: 1000 }`): an ElectrumR server that we keep one live line to, so orders appear in seconds (see [Live payment detection](#live-payment-detection)). In the process that holds the live line, while its link is up, we also read it when we check a payment before capture. There it can be one of the two services that must agree. In other processes, or while the link is down, two of the services in `chainProviders` decide. `false` turns the live line off and removes ElectrumR from the capture check: the services in `chainProviders` then do everything. Only `wss://` addresses are accepted, and `ws://` only for localhost, for testing. List more than one address in `servers` to have a second one tried when the first cannot be reached. `maxSubscriptions` is the most addresses we follow at once over the live line.
 - `priceProviders` (default `["bananablocks", "whatsonchain"]`): where prices come from, in the order they are tried.
@@ -145,16 +146,36 @@ To check that the line works, look in the server log for `Live payment detection
 
 ## Orders
 
-- A transaction is seen that pays the quoted amount (within your `underpaymentTolerance`): the order is placed with payment status **Awaiting**. A few satoshis sent to an address do not place an order.
+- A transaction is seen that pays the quoted amount (within your `paymentTolerance`): the order is placed with payment status **Awaiting**. A few satoshis sent to an address do not place an order.
 - It reaches `confirmations` and covers the amount: **Captured**. Only fulfill captured orders. We capture only when two different data services agree. Each one, read fresh, must list the payment with your address and the same amount, put it in the same block, and count at least `confirmations` on its own. The services are asked in your `chainProviders` order. In the process that holds the live line, while its link is up, ElectrumR is asked first. A single service is never enough.
 - **Only one data service answers:** the order is placed as usual and stays **Awaiting**. We keep checking every run, and capture as soon as a second service confirms. The server log has one line per payment per hour that says it is waiting for a second data service.
 - **Two services disagree** (for example on the block): nothing is captured until they agree. If the chain reorganizes before capture, we follow the block the services agree on and wait for the confirmations on it.
 - **Underpaid:** once the payment confirms, the order is placed if it was not yet and stays **Awaiting**. The remainder is quoted on a new address at the current rate. A shortfall that rounds to nothing in the order currency counts as paid.
 - **Extra output that never confirms:** an address settles once its confirmed outputs cover the quote. Any other output on it is recorded as late for you to reconcile. This includes a payment that was seen in a block and that the data services no longer list, for example after a reorganization: when a later payment that two services confirm covers the quote, the order is captured on it. Until then the order stays **Awaiting**, and the server log says once an hour that the data services no longer list that transaction.
-- **Overpaid:** the order is captured, and the admin order page shows the amount received with an **Overpaid** flag. Refund the difference from your wallet.
+- **Overpaid:** the order is captured, and the admin order page shows the amount received with an **Overpaid** flag. Any excess is flagged unless you set `overpaymentTolerance`. Refund the difference from your wallet.
 - **Paid after the quote ended:** the amount is valued again at the current rate before it is judged, so it counts as paid, underpaid or overpaid by that rate.
 - **Paid to an address after it settled or was canceled:** the payment is recorded and shown on the order page for you to reconcile by hand. It is never counted twice.
 - **Never confirms:** the order stays **Awaiting**. Cancel it in the admin.
+
+## After capture
+
+Every settled payment is read again by transaction id, every 2 minutes (all due payments in one batched read), until each of its transactions has 6 confirmations. The watch runs inside the `watchDays` window, so keep `watchDays` at one day or more (BitPay credits a merchant after six confirmations whatever the speed setting). Then it is left alone.
+
+If the transaction cannot be found, in a block or in the mempool, on 3 reads in a row at least 2 minutes apart, and at least two different data services answered that they do not have it (a busy, rate-limited or unreadable answer does not count), the payment is marked **Invalid** on the admin order page and you are alerted (BTCPay Server has the same Invalid state: verify the payment independently before changing the order or refunding it). If the transaction is found again later, the mark is cleared and the log says so. We never change the order or the payment status ourselves: you decide.
+
+## Alerts
+
+You are told about every payment that needs a look, once per payment and kind:
+
+| Kind | When |
+|---|---|
+| `invalid` | A captured payment's transaction is no longer on the chain. |
+| `paid_session_deleted` | Money was received for a cart whose payment session was deleted (not when Medusa only cancels a payment, which it also does when an authorization fails and then retries). |
+| `order_not_placed` | Money is in but Medusa did not place the order within 3 days. |
+| `late_payment` | Money arrived on an address that was already settled or canceled, or an output that was not confirmed when the address settled. |
+| `overpaid` | More than the order total was paid (see `overpaymentTolerance`). |
+
+Each alert is a line in the server log (error level), an event `bsv.payment.attention` on Medusa's event bus with `{ provider_id, kind, address, satoshis, txid, cart_id, order_id }` (`cart_id` and `order_id` are `null` when they cannot be found), and a notification in the admin feed when the Notification Module and a provider for the `feed` channel are set up. Without the Notification Module the log line and the event still go out. The event and the notification go out once a scheduled job, route or subscriber of the plugin has run in the process, which happens within seconds of the start; before that only the log line is written, and the alert is raised in full the next time that payment comes up. Subscribe to the event to send yourself an email or a message.
 
 Each output pays one order only. We record every output we count in a ledger, and an output can belong to one address only, whatever a shopper sends. The address index is a counter in your database that only goes up, so no two checkouts share an address.
 

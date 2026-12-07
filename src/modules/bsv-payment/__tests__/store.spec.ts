@@ -101,6 +101,83 @@ const gapCases = (make: () => Promise<{ store: BsvStore; xpub: string }>) => {
   })
 }
 
+function watchCases(make: () => Promise<{ store: BsvStore; xpub: string; id: (name: string) => string }>) {
+  it("lists settled rows to watch, captured or not, least recently read first, and leaves out the rest", async () => {
+    const { store, xpub, id } = await make()
+    const now = Date.now()
+    const watched = async (over: Partial<AddressRow>, name: string) => {
+      const fresh = row({
+        id: id(name),
+        xpub_id: xpub,
+        idempotency_key: `key-${id(name)}`,
+        derivation_index: Math.floor(Math.random() * 1e9),
+        status: "settled",
+        settled_at: now - 600_000,
+        watch_until: now + 86_400_000,
+        ...over,
+      })
+
+      // An insert leaves the columns added in 1.0.1 to their defaults: set them after.
+      await store.insertAddress(fresh)
+      await store.updateAddress(fresh.id, {
+        last_watch_at: fresh.last_watch_at,
+        watch_done_at: fresh.watch_done_at,
+        missing_reads: fresh.missing_reads,
+        invalid_at: fresh.invalid_at,
+      })
+    }
+
+    await watched({ last_watch_at: now - 600_000 }, "older")
+    await watched({ last_watch_at: null }, "never")
+    await watched({ last_watch_at: now - 30_000 }, "recent")
+    await watched({ captured_at: null, last_watch_at: now - 300_000 }, "uncaptured")
+    await watched({ watch_done_at: now - 10 }, "done")
+    await watched({ watch_until: now - 1 }, "expired")
+    await watched({ status: "in_progress", settled_at: null }, "open")
+    // Settled a moment ago: the capture gate has just read it.
+    await watched({ settled_at: now - 5000 }, "fresh")
+
+    const due = await store.watchedPayments(now, now - 120_000, 10, xpub)
+
+    expect(due.map((item) => item.id)).toEqual([id("never"), id("older"), id("uncaptured")])
+    expect(await store.watchedPayments(now, now - 120_000, 1, xpub)).toHaveLength(1)
+    expect(await store.watchedPayments(now, now - 120_000, 10, `${xpub}-other`)).toEqual([])
+
+    await store.updateAddress(id("older"), {
+      last_watch_at: now,
+      missing_reads: 2,
+      invalid_at: now,
+      watch_done_at: null,
+    })
+    expect(await store.getAddress(id("older"))).toEqual(
+      expect.objectContaining({ last_watch_at: now, missing_reads: 2, invalid_at: now, watch_done_at: null })
+    )
+  })
+
+  it("gives an alert to one caller only until it is cleared", async () => {
+    const { store, xpub } = await make()
+    const key = `invalid:${xpub}:tx1`
+
+    expect(await store.claimAlert(key)).toBe(true)
+    expect(await store.claimAlert(key)).toBe(false)
+    await store.purgeWindows(Date.now() + 86_400_000)
+    expect(await store.claimAlert(key)).toBe(false)
+    expect((await Promise.all(Array.from({ length: 8 }, () => store.claimAlert(`${key}:race`)))).filter(Boolean)).toHaveLength(1)
+    await store.clearAlert(key)
+    expect(await store.claimAlert(key)).toBe(true)
+  })
+}
+
+describe("MemoryStore release 1.0.1 queries", () => {
+  let n = 0
+
+  watchCases(async () => {
+    n += 1
+
+    return { store: new MemoryStore(), xpub: `acct-w${n}`, id: (name) => `${name}-${n}` }
+  })
+})
+
 describe("MemoryStore gap queries", () => {
   gapCases(async () => ({ store: new MemoryStore(), xpub: "acct" }))
 })
@@ -404,6 +481,16 @@ describeDb("PgStore on PostgreSQL", () => {
     expect((await store.unappliedAddresses(10, "acct-due")).map((item) => item.id)).toEqual([
       "due-4",
     ])
+  })
+
+  describe("release 1.0.1 queries", () => {
+    let n = 0
+
+    watchCases(async () => {
+      n += 1
+
+      return { store, xpub: `acct-w${n}-${process.pid}`, id: (name) => `${name}-pg${n}` }
+    })
   })
 
   describe("gap queries", () => {

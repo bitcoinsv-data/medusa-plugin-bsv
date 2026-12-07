@@ -1,6 +1,6 @@
 {
   "name": "@bitcoinsv-data/medusa-plugin-bsv",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Accept Bitcoin SV (BSV) payments in Medusa v2, straight to the merchant's own wallet.",
   "author": "BSV Data",
   "license": "MIT",

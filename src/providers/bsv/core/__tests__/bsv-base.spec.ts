@@ -1306,7 +1306,7 @@ describe("BsvProviderService", () => {
       )
     })
 
-    it("records and warns about an overpayment, and still completes the payment", async () => {
+    it("records an overpayment, and still completes the payment", async () => {
       const { provider, store, container } = buildProvider()
 
       await seed(store, settledRow({ paid_satoshis: 600_000, paid_fiat: 600, observed_seq: 2 }))
@@ -1317,9 +1317,6 @@ describe("BsvProviderService", () => {
       expect(result.action).toEqual(PaymentActions.SUCCESSFUL)
       expect(persisted(container)).toEqual(
         expect.objectContaining({ paid_satoshis: 600_000, paid_fiat: 600, overpaid: true })
-      )
-      expect(container.logger.warn).toHaveBeenCalledWith(
-        expect.stringContaining("overpaid: received 600")
       )
     })
 

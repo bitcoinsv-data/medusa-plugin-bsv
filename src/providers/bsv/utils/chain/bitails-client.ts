@@ -122,13 +122,19 @@ export class BitailsClient implements ChainService {
    * A transaction Bitails does not know, or whose output list it marks as
    * partial, is left out.
    */
-  async readTransactions(txids: string[]): Promise<TxFact[]> {
+  async readTransactions(txids: string[], notFound?: Set<string>): Promise<TxFact[]> {
     const facts: TxFact[] = []
 
     for (const txid of txids) {
       const { status, body } = await this.call(`/tx/${txid}`, undefined, [404])
 
-      if (status === 404 || !body || typeof body !== "object") {
+      if (status === 404) {
+        notFound?.add(txid)
+
+        continue
+      }
+
+      if (!body || typeof body !== "object") {
         continue
       }
 

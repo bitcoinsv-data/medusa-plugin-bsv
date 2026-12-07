@@ -51,6 +51,15 @@ export interface AddressRow {
   last_emitted_at: number | null
   observed_at: number | null
   requote_pending: boolean
+
+  /** When the payment was last read by transaction id after capture. */
+  last_watch_at: number | null
+  /** When the payment reached 6 confirmations and stopped being watched. */
+  watch_done_at: number | null
+  /** Consecutive reads in which no service had the transaction. */
+  missing_reads: number
+  /** When the transaction was found missing for good. Cleared if it is found again. */
+  invalid_at: number | null
 }
 
 export type AddressPatch = Partial<
@@ -126,6 +135,17 @@ export interface BsvStore {
   setOutputKind(id: string, kind: OutputKind): Promise<void>
   listOutputs(addresses: string[]): Promise<OutputRow[]>
   dueAddresses(now: number, limit: number, xpubId?: string): Promise<AddressRow[]>
+  /**
+   * Settled rows still to be watched to 6 confirmations: not read since
+   * `readBefore` and not settled since then (the capture gate has just read
+   * those), inside the watch window. Least recently read first.
+   */
+  watchedPayments(
+    now: number,
+    readBefore: number,
+    limit: number,
+    xpubId?: string
+  ): Promise<AddressRow[]>
   unappliedAddresses(limit: number, xpubId?: string): Promise<AddressRow[]>
   /** Rows by address, for a check of a few rows. Deleted rows are left out. */
   addressesById(addresses: string[]): Promise<AddressRow[]>
@@ -155,6 +175,14 @@ export interface BsvStore {
    * expiry.
    */
   claimGapWarning(xpubId: string, from: number): Promise<boolean>
+
+  /**
+   * Claims a merchant alert: true for the one caller that records it, false
+   * when it was already raised. One window row `alert:<key>`, no expiry.
+   */
+  claimAlert(key: string): Promise<boolean>
+  /** Lets an alert be raised again, for a problem that cleared. */
+  clearAlert(key: string): Promise<void>
 
   reserve(id: string, limit: number, expiresAt: number): Promise<boolean>
   getWindow(id: string): Promise<WindowRow | undefined>
@@ -195,6 +223,9 @@ const TIME_COLUMNS = new Set([
   "last_checked_at",
   "last_emitted_at",
   "observed_at",
+  "last_watch_at",
+  "watch_done_at",
+  "invalid_at",
 ])
 
 const ADDRESS_COLUMNS = [
@@ -230,7 +261,20 @@ const ADDRESS_COLUMNS = [
   "last_emitted_at",
   "observed_at",
   "requote_pending",
+  "last_watch_at",
+  "watch_done_at",
+  "missing_reads",
+  "invalid_at",
 ] as const
+
+/**
+ * The columns an insert writes: the ones added in 1.0.1 are left to their
+ * database defaults, so a checkout still works before `db:migrate` is run.
+ */
+const INSERT_COLUMNS = ADDRESS_COLUMNS.filter(
+  (column) =>
+    !["last_watch_at", "watch_done_at", "missing_reads", "invalid_at"].includes(column)
+)
 
 const PATCH_COLUMNS = new Set<string>(
   ADDRESS_COLUMNS.filter(
@@ -278,6 +322,10 @@ function toAddressRow(row: Record<string, unknown>): AddressRow {
     last_emitted_at: ms(row.last_emitted_at),
     observed_at: ms(row.observed_at),
     requote_pending: Boolean(row.requote_pending),
+    last_watch_at: ms(row.last_watch_at),
+    watch_done_at: ms(row.watch_done_at),
+    missing_reads: Number(row.missing_reads ?? 0),
+    invalid_at: ms(row.invalid_at),
   }
 }
 
@@ -345,12 +393,12 @@ export class PgStore implements BsvStore {
   }
 
   async insertAddress(row: AddressRow): Promise<boolean> {
-    const values = ADDRESS_COLUMNS.map((column) =>
+    const values = INSERT_COLUMNS.map((column) =>
       dbValue(column, row[column as keyof AddressRow])
     )
     const rows = await this.rows(
-      `INSERT INTO bsv_payment_address (${ADDRESS_COLUMNS.join(", ")})
-       VALUES (${placeholders(ADDRESS_COLUMNS.length)})
+      `INSERT INTO bsv_payment_address (${INSERT_COLUMNS.join(", ")})
+       VALUES (${placeholders(INSERT_COLUMNS.length)})
        ON CONFLICT (id) DO NOTHING RETURNING id`,
       values
     )
@@ -532,6 +580,25 @@ export class PgStore implements BsvStore {
     return rows.map(toAddressRow)
   }
 
+  async watchedPayments(
+    now: number,
+    readBefore: number,
+    limit: number,
+    xpubId?: string
+  ): Promise<AddressRow[]> {
+    const rows = await this.rows(
+      `SELECT * FROM bsv_payment_address
+       WHERE status = 'settled' AND watch_done_at IS NULL
+         AND watch_until > ? AND (last_watch_at IS NULL OR last_watch_at <= ?)
+         AND (settled_at IS NULL OR settled_at <= ?)
+         AND deleted_at IS NULL AND (?::text IS NULL OR xpub_id = ?)
+       ORDER BY last_watch_at NULLS FIRST LIMIT ?`,
+      [new Date(now), new Date(readBefore), new Date(readBefore), xpubId ?? null, xpubId ?? null, limit]
+    )
+
+    return rows.map(toAddressRow)
+  }
+
   async unappliedAddresses(limit: number, xpubId?: string): Promise<AddressRow[]> {
     const rows = await this.rows(
       `SELECT * FROM bsv_payment_address
@@ -615,6 +682,21 @@ export class PgStore implements BsvStore {
     )
 
     return rows.length === 1
+  }
+
+  async claimAlert(key: string): Promise<boolean> {
+    const rows = await this.rows(
+      `INSERT INTO bsv_payment_window (id, used, until, value) VALUES (?, 0, NULL, NULL)
+       ON CONFLICT (id) DO NOTHING
+       RETURNING id`,
+      [`alert:${key}`]
+    )
+
+    return rows.length === 1
+  }
+
+  async clearAlert(key: string): Promise<void> {
+    await this.rows("DELETE FROM bsv_payment_window WHERE id = ?", [`alert:${key}`])
   }
 
   async reserve(id: string, limit: number, expiresAt: number): Promise<boolean> {

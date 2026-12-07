@@ -5,12 +5,14 @@ import {
   OutputRow,
 } from "../../../modules/bsv-payment/store"
 import { fiatToSatoshis, scriptForAddress } from "../utils"
-import { minimumAcceptedSatoshis } from "../utils/amounts"
+import { isOverpaid, minimumAcceptedSatoshis } from "../utils/amounts"
 import { ChainReader, OperatorFact } from "../utils/chain/reader"
 import { ObservedOutput } from "../utils/chain/types"
 import { RateClient } from "../utils/rates"
+import { alertKey, raiseAlert } from "./alerts"
 import { captureVerdict } from "./gate"
 import { confirmedOutputs, inProgressPatch, judgeRow, kindFor, LATE_GRACE_MS } from "./ledger"
+import { AppContainer } from "./runtime"
 import { Settings } from "./settings"
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -24,6 +26,18 @@ const GIVE_UP_MS = 3 * DAY_MS
 /** Rows read per run, oldest due first. */
 const MAX_DUE = 400
 const MAX_EMIT = 100
+/**
+ * A captured payment is read by transaction id until it has this many
+ * confirmations (BitPay credits a merchant after six whatever the speed
+ * setting), every two minutes, at most this many rows per run, all in one batched read.
+ */
+export const WATCH_CONFIRMATIONS = 6
+export const WATCH_EVERY_MS = 2 * 60 * 1000
+const MAX_WATCH = 20
+/** Reads in a row, each at least two minutes after the last, that find the transaction nowhere. */
+const MISSING_READS = 3
+/** Data services that must answer "not found" before a read counts as missing. */
+const MISSING_SERVICES = 2
 
 interface Logger {
   info(message: string): void
@@ -42,6 +56,8 @@ export interface CheckerDeps {
   logger: Logger
   /** Tells Medusa something was seen on an address. */
   emit(provider: string, address: string): Promise<void>
+  /** Where alerts find the event bus and the notification module. Defaults to the container the process has seen. */
+  app?: () => AppContainer | undefined
   now?: () => number
 }
 
@@ -69,6 +85,8 @@ export interface CheckSummary {
  */
 export class PaymentChecker {
   private static readonly gaveUp = new Set<string>()
+  /** Set once the watch has failed, so its failure is logged once. */
+  private static watchFailed = false
   /** When each row last logged that its capture waits. */
   private static readonly waitLogged = new Map<string, number>()
 
@@ -119,6 +137,22 @@ export class PaymentChecker {
 
     // Rows that waited for a fresh rate are tried again even when unread.
     summary.emitted = await this.emitPending_(now)
+
+    // Captured payments are followed to 6 confirmations. A targeted run (the
+    // live line) leaves that to the job.
+    if (!targeted) {
+      try {
+        await this.watchCaptured_(now)
+      } catch (error) {
+        // Most likely the migration of 1.0.1 has not been run yet: say so once, and go on.
+        if (!PaymentChecker.watchFailed) {
+          PaymentChecker.watchFailed = true
+          this.deps.logger.warn(
+            `Watching BSV payments to 6 confirmations failed: ${(error as Error).message}. If the database was not migrated after the update, run npx medusa db:migrate.`
+          )
+        }
+      }
+    }
 
     return summary
   }
@@ -196,9 +230,14 @@ export class PaymentChecker {
       if (kind === "counted") {
         newCounted = true
       } else if (kind === "late") {
-        logger.warn(
-          `A payment of ${output.satoshis} satoshis (${id}) reached ${row.id} after it was settled or canceled. It was recorded for manual reconciliation.`
-        )
+        await this.alert_({
+          kind: "late_payment",
+          address: row.id,
+          satoshis: output.satoshis,
+          txid: output.txid,
+          session_id: row.session_id,
+          message: `A payment of ${output.satoshis} satoshis (${id}) reached ${row.id} after it was settled or canceled. It was recorded for manual reconciliation.`,
+        })
       } else if (kind === "before_issue") {
         logger.warn(
           `Output ${id} on ${row.id} is older than the address was. It was not counted.`
@@ -298,6 +337,19 @@ export class PaymentChecker {
 
     if (written && patch.status === "settled" && row.status !== "settled") {
       await this.setAsideUnconfirmed_(row, outputs, tip)
+
+      if (
+        isOverpaid(patch.paid_satoshis ?? 0, row.expected_satoshis, settings.overpaymentTolerance)
+      ) {
+        await this.alert_({
+          kind: "overpaid",
+          address: row.id,
+          satoshis: patch.paid_satoshis ?? null,
+          txid: patch.txid ?? null,
+          session_id: row.session_id,
+          message: `BSV payment on ${row.id} overpaid: received ${patch.paid_fiat} ${row.currency_code.toUpperCase()} for ${row.fiat_amount} ${row.currency_code.toUpperCase()}. Refund the difference from your wallet.`,
+        })
+      }
     }
 
     return changed
@@ -443,15 +495,20 @@ export class PaymentChecker {
     outputs: OutputRow[],
     tip: number | null
   ): Promise<void> {
-    const { store, settings, logger } = this.deps
+    const { store, settings } = this.deps
     const confirmed = new Set(confirmedOutputs(outputs, tip, settings).map((output) => output.id))
 
     for (const output of outputs) {
       if (output.kind === "counted" && !confirmed.has(output.id)) {
         await store.setOutputKind(output.id, "late")
-        logger.warn(
-          `An output of ${output.satoshis} satoshis (${output.id}) on ${row.id} was not confirmed when the address settled. It was not counted and was recorded for manual reconciliation.`
-        )
+        await this.alert_({
+          kind: "late_payment",
+          address: row.id,
+          satoshis: output.satoshis,
+          txid: output.txid,
+          session_id: row.session_id,
+          message: `An output of ${output.satoshis} satoshis (${output.id}) on ${row.id} was not confirmed when the address settled. It was not counted and was recorded for manual reconciliation.`,
+        })
       }
     }
   }
@@ -482,6 +539,117 @@ export class PaymentChecker {
     }
   }
 
+  private alert_(alert: Parameters<typeof raiseAlert>[1]): Promise<boolean> {
+    const { provider, store, logger, app } = this.deps
+
+    return raiseAlert({ provider, store, logger, app }, alert)
+  }
+
+  /**
+   * Reads each settled payment's transactions by txid, every two minutes,
+   * until every one has 6 confirmations. All the due rows are read in one
+   * batched call. A transaction no data service has (at least two different
+   * services said in so many words that they do not know it) on three reads in
+   * a row marks the row
+   * invalid and tells the merchant; if it is found again the mark is cleared.
+   * Medusa's payment and order status are never touched: the merchant decides.
+   */
+  private async watchCaptured_(now: number): Promise<void> {
+    const { store, reader, logger } = this.deps
+    const rows = await store.watchedPayments(
+      now,
+      now - WATCH_EVERY_MS,
+      MAX_WATCH,
+      this.deps.xpubId
+    )
+
+    if (!rows.length) {
+      return
+    }
+
+    const all = (await store.listOutputs(rows.map((row) => row.id))).filter(
+      (output) => output.kind === "counted"
+    )
+    const read = await reader.confirmTransactions(
+      [...new Set(all.map((output) => output.txid))],
+      { withoutElectrum: true }
+    )
+
+    for (const row of rows) {
+      const outputs = all.filter((output) => output.address === row.id)
+      const txids = [...new Set(outputs.map((output) => output.txid))]
+
+      if (!txids.length) {
+        await store.updateAddress(row.id, { watch_done_at: now, last_watch_at: now })
+
+        continue
+      }
+
+      const answers = (txid: string) => read.get(txid) ?? []
+      const missing = txids.filter(
+        (txid) => !answers(txid).length && (read.notFound?.get(txid) ?? 0) >= MISSING_SERVICES
+      )
+      const patch: AddressPatch = { last_watch_at: now }
+      // The flag is announced so the session data (and the order widget) show it.
+      // observed_seq and observed_at stay as they are: they time Medusa's own work on the row.
+      let announce = false
+
+      if (missing.length) {
+        patch.missing_reads = row.missing_reads + 1
+
+        if (patch.missing_reads >= MISSING_READS && !row.invalid_at) {
+          patch.invalid_at = now
+          announce = true
+        }
+      } else if (txids.every((txid) => answers(txid).length)) {
+        patch.missing_reads = 0
+
+        if (row.invalid_at) {
+          patch.invalid_at = null
+          announce = true
+        }
+
+        const depth = Math.min(
+          ...txids.flatMap((txid) =>
+            answers(txid).map((answer) => answer.fact.confirmations ?? 0)
+          )
+        )
+
+        if (depth >= WATCH_CONFIRMATIONS) {
+          patch.watch_done_at = now
+        }
+      }
+
+      await store.updateAddress(row.id, patch)
+
+      if (announce) {
+        await this.deps.emit(this.deps.provider, row.id)
+      }
+
+      if (patch.invalid_at) {
+        const txid = missing[0]
+        const lost = outputs.filter((output) => output.txid === txid)
+
+        await this.alert_({
+          kind: "invalid",
+          address: row.id,
+          satoshis: lost.reduce((sum, output) => sum + output.satoshis, 0),
+          txid,
+          session_id: row.session_id,
+          message: `Payment invalid: transaction ${txid} is no longer on the chain. Verify it before fulfilling, or ask the customer to pay again.`,
+        })
+      } else if (patch.invalid_at === null) {
+        for (const txid of txids) {
+          await store.clearAlert(alertKey({ kind: "invalid", address: row.id, txid }))
+        }
+
+        logger.info(
+          `Transaction ${row.txid ?? txids[0]} of the BSV payment on ${row.id} is on the chain again. The invalid mark was cleared.`
+        )
+      }
+    }
+  }
+
   private async emitPending_(now: number): Promise<number> {
     const { store, deps } = { store: this.deps.store, deps: this.deps }
     const pending = await store.unappliedAddresses(MAX_EMIT, deps.xpubId)
@@ -498,9 +666,14 @@ export class PaymentChecker {
       if (age > GIVE_UP_MS) {
         if (!PaymentChecker.gaveUp.has(row.id)) {
           PaymentChecker.gaveUp.add(row.id)
-          deps.logger.error(
-            `Medusa has not finished the BSV payment on ${row.id} in 3 days. Please look at the order.`
-          )
+          await this.alert_({
+            kind: "order_not_placed",
+            address: row.id,
+            satoshis: row.paid_satoshis || null,
+            txid: row.txid,
+            session_id: row.session_id,
+            message: `Medusa has not finished the BSV payment on ${row.id} in 3 days. Please look at the order.`,
+          })
         }
 
         continue

@@ -87,7 +87,15 @@ export interface OperatorFact {
  * Each operator's own answers, by transaction. `silent` counts, per
  * transaction, the operators that answered the read but did not list it.
  */
-export type Confirmations = Map<string, OperatorFact[]> & { silent?: Map<string, number> }
+export type Confirmations = Map<string, OperatorFact[]> & {
+  silent?: Map<string, number>
+  /**
+   * Per transaction, how many different services said in so many words that
+   * they do not know it. A busy, partial or unreadable answer is not counted,
+   * and two entries on one endpoint are one service.
+   */
+  notFound?: Map<string, number>
+}
 
 /** What one data service's transaction history says about an address. */
 export interface HistoryAnswer {
@@ -312,7 +320,10 @@ export class ChainReader {
    * service's own, so two answers are two opinions. A transaction fewer than
    * two operators answered for comes back with fewer than two entries.
    */
-  async confirmTransactions(txids: string[]): Promise<Confirmations> {
+  async confirmTransactions(
+    txids: string[],
+    options: { withoutElectrum?: boolean } = {}
+  ): Promise<Confirmations> {
     const result: Confirmations = new Map<string, OperatorFact[]>(
       [...new Set(txids)].map((txid) => [txid, []])
     )
@@ -320,10 +331,16 @@ export class ChainReader {
 
     result.silent = silent
 
+    const notFoundBy = new Map<string, Set<string>>()
+
+    result.notFound = new Map()
+
     // Two entries that point at one endpoint are one operator, not two.
     const answered = new Map<string, Set<string>>()
 
-    for (const entry of this.gateEntries) {
+    // The follow-up reads of settled payments leave ElectrumR's allowance to
+    // the live line and the capture gate.
+    for (const entry of options.withoutElectrum ? this.entries : this.gateEntries) {
       const lacking = [...result]
         .filter(([, answers]) => answers.length < GATE_OPERATORS)
         .map(([txid]) => txid)
@@ -340,9 +357,22 @@ export class ChainReader {
         continue
       }
 
-      const facts = await this.attempt(entry, () => entry.service.readTransactions!(lacking))
+      const refused = new Set<string>()
+      const facts = await this.attempt(entry, () =>
+        entry.service.readTransactions!(lacking, refused)
+      )
 
       if (facts) {
+        for (const txid of refused) {
+          if (!facts.some((fact) => fact.txid === txid)) {
+            const by = notFoundBy.get(txid) ?? new Set<string>()
+
+            by.add(entry.endpoint)
+            notFoundBy.set(txid, by)
+            result.notFound!.set(txid, by.size)
+          }
+        }
+
         for (const txid of lacking) {
           if (!facts.some((fact) => fact.txid === txid)) {
             silent.set(txid, (silent.get(txid) ?? 0) + 1)

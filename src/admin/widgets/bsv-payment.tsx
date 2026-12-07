@@ -19,6 +19,7 @@ type BsvPayment = {
   paid_fiat: number
   payment_status: number
   outputs?: OutputRef[]
+  invalid?: boolean
 }
 
 type BsvData = {
@@ -27,6 +28,7 @@ type BsvData = {
   paid_fiat: number
   overpaid?: boolean
   underpaid?: boolean
+  invalid?: boolean
   payments?: BsvPayment[]
   late_outputs?: OutputRef[]
   rejected_outputs?: OutputRef[]
@@ -123,6 +125,11 @@ const BsvPaymentWidget = ({ data: order }: DetailWidgetProps<AdminOrder>) => {
                   Confirming
                 </Badge>
               )}
+              {data.invalid && (
+                <Badge color="red" size="2xsmall">
+                  Invalid
+                </Badge>
+              )}
               {data.overpaid && (
                 <Badge color="orange" size="2xsmall">
                   Overpaid
@@ -141,6 +148,15 @@ const BsvPaymentWidget = ({ data: order }: DetailWidgetProps<AdminOrder>) => {
                 {data.required_confirmations ?? 2} confirmations and two data
                 services agree on it; nothing needs to be done. If it stays here
                 long after that, check the server log.
+              </Text>
+            )}
+            {data.invalid && (
+              <Text size="small" className="text-ui-fg-subtle">
+                A transaction of this payment is no longer on the chain: two
+                data services do not have it. Verify the payment independently
+                before you fulfill the order or refund it. The order and
+                payment status were not changed. If the transaction comes back,
+                this mark is cleared.
               </Text>
             )}
             {data.underpaid && !confirming && (

@@ -150,6 +150,22 @@ export class MemoryStore implements BsvStore {
       .map((row) => ({ ...row }))
   }
 
+  async watchedPayments(now: number, readBefore: number, limit: number, xpubId?: string) {
+    return [...this.addresses.values()]
+      .filter(
+        (row) =>
+          row.status === "settled" &&
+          row.watch_done_at === null &&
+          row.watch_until > now &&
+          (row.settled_at === null || row.settled_at <= readBefore) &&
+          (row.last_watch_at === null || row.last_watch_at <= readBefore) &&
+          (!xpubId || row.xpub_id === xpubId)
+      )
+      .sort((a, b) => (a.last_watch_at ?? 0) - (b.last_watch_at ?? 0))
+      .slice(0, limit)
+      .map((row) => ({ ...row }))
+  }
+
   async unappliedAddresses(limit: number, xpubId?: string) {
     return [...this.addresses.values()]
       .filter(
@@ -225,6 +241,22 @@ export class MemoryStore implements BsvStore {
     this.windows.set(id, { id, used: 0, until: null, value: null })
 
     return true
+  }
+
+  async claimAlert(key: string) {
+    const id = `alert:${key}`
+
+    if (this.windows.has(id)) {
+      return false
+    }
+
+    this.windows.set(id, { id, used: 0, until: null, value: null })
+
+    return true
+  }
+
+  async clearAlert(key: string) {
+    this.windows.delete(`alert:${key}`)
   }
 
   async reserve(id: string, limit: number, expiresAt: number) {

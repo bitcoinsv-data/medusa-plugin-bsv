@@ -5,70 +5,17 @@ import { randomUUID } from "crypto"
 import { ensureListener } from "../providers/bsv/core/live"
 import { CHECK_LEASE_MS, checkerFor } from "../providers/bsv/core/provider-run"
 import { bindContainer, sharedStore } from "../providers/bsv/core/runtime"
-import { electrumFor } from "../providers/bsv/core/settings"
-import { BsvOptions } from "../providers/bsv/types"
+import { BsvProviderConfig, bsvProviders, electrumFor } from "../providers/bsv/core/settings"
 
 /** Window rows older than this are removed. */
 const KEEP_WINDOWS_MS = 2 * 24 * 60 * 60 * 1000
+
+export { BsvProviderConfig, bsvProviders }
 
 interface Logger {
   info(message: string): void
   warn(message: string): void
   error(message: string): void
-}
-
-export interface BsvProviderConfig {
-  /** `bsv_<id>`, the name Medusa gives the provider in webhook events. */
-  hookName: string
-  options: BsvOptions
-}
-
-/** The store's BSV providers: each entry of the payment module's `providers` that resolves to this package. */
-export function bsvProviders(container: MedusaContainer): BsvProviderConfig[] {
-  let config: { modules?: unknown } | undefined
-
-  try {
-    config = container.resolve<{ modules?: unknown }>(
-      ContainerRegistrationKeys.CONFIG_MODULE
-    )
-  } catch {
-    return []
-  }
-
-  const modules = config?.modules
-  const entries = Array.isArray(modules)
-    ? modules
-    : Object.values((modules ?? {}) as Record<string, unknown>)
-  const found: BsvProviderConfig[] = []
-
-  for (const entry of entries) {
-    const providers = (entry as { options?: { providers?: unknown } } | null)
-      ?.options?.providers
-
-    if (!Array.isArray(providers)) {
-      continue
-    }
-
-    for (const provider of providers as {
-      resolve?: unknown
-      id?: unknown
-      options?: BsvOptions
-    }[]) {
-      if (
-        typeof provider?.resolve !== "string" ||
-        !provider.resolve.includes("medusa-plugin-bsv") ||
-        !provider.options?.xpub
-      ) {
-        continue
-      }
-
-      const id = typeof provider.id === "string" && provider.id ? provider.id : "bsv"
-
-      found.push({ hookName: `bsv_${id}`, options: provider.options })
-    }
-  }
-
-  return found
 }
 
 /**

@@ -85,18 +85,29 @@ export interface BsvOptions {
   priceLockSeconds?: number
 
   /**
-   * Fraction of the expected amount that may be missing and still count as
-   * paid. `0.01` allows a 1% shortfall.
+   * Percent of the expected amount that may be missing and still count as
+   * paid, from 0 to 100. `1` allows a 1 % shortfall. Same meaning as the
+   * BTCPay Server `paymentTolerance` setting.
    *
+   * @defaultValue 0
+   */
+  paymentTolerance?: number
+
+  /**
+   * Fraction of the expected amount that may be missing and still count as
+   * paid. `0.01` allows a 1 % shortfall. Setting it together with
+   * `paymentTolerance` is an error.
+   *
+   * @deprecated Use `paymentTolerance`, in percent. It is removed in 2.0.0.
    * @defaultValue 0
    */
   underpaymentTolerance?: number
 
   /**
    * Fraction of the expected amount that may be received in excess before the
-   * payment is flagged for manual review.
+   * payment is flagged as overpaid. With `0`, any excess is flagged.
    *
-   * @defaultValue 0.05
+   * @defaultValue 0
    */
   overpaymentTolerance?: number
 
@@ -174,6 +185,8 @@ export interface BsvPayment {
   outputs?: BsvOutputRef[]
   late_outputs?: BsvOutputRef[]
   rejected_outputs?: BsvOutputRef[]
+  /** True while a captured payment's transaction is no longer found on the chain. */
+  invalid?: boolean
 }
 
 /**
@@ -203,6 +216,8 @@ export interface BsvPaymentData extends Record<string, unknown> {
 
   underpaid?: boolean
   overpaid?: boolean
+  /** True when a captured payment's transaction is no longer found on the chain. */
+  invalid?: boolean
   late_outputs?: BsvOutputRef[]
   rejected_outputs?: BsvOutputRef[]
   credits?: string[]

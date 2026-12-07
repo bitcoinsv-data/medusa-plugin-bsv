@@ -83,8 +83,12 @@ export interface ChainService {
   /**
    * Reads transactions fresh, never from a cache shared with another service.
    * A transaction the service does not know or cannot read is left out.
+   * `notFound`, when given, collects the transactions the service said, in
+   * so many words, that it does not know (HTTP 404, an "unknown" record, or
+   * "No such mempool or blockchain transaction"). A busy answer, a partial
+   * or unreadable record is not one.
    */
-  readTransactions?(txids: string[]): Promise<TxFact[]>
+  readTransactions?(txids: string[], notFound?: Set<string>): Promise<TxFact[]>
 }
 
 export interface HttpResult {

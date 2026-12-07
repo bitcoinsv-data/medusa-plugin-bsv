@@ -21,11 +21,13 @@ const buildContainer = ({
   sessionId = "payses_1",
   orders = [] as { order_id: string }[],
   fail = false,
+  captured = false,
 }: {
   action: PaymentActions
   sessionId?: string
   orders?: { order_id: string }[]
   fail?: boolean
+  captured?: boolean
 }) => {
   const paymentModule = {
     getWebhookActionAndData: jest.fn().mockResolvedValue({
@@ -49,6 +51,8 @@ const buildContainer = ({
           return { data: [{ cart_id: "cart_1" }] }
         case "order_cart":
           return { data: orders }
+        case "payment":
+          return { data: captured ? [{ id: "pay_1", captured_at: "2026-12-07T10:00:00Z" }] : [{ id: "pay_1", captured_at: null }] }
         default:
           return { data: [] }
       }
@@ -122,6 +126,18 @@ describe("bsvPaymentObservedHandler", () => {
         data: { session_id: "payses_1", amount: 100 },
       },
     })
+    expect(await applied()).toBe(3)
+  })
+
+  it("does not run Medusa's payment processing again for a payment that was already captured", async () => {
+    const { container, workflowEngine } = buildContainer({
+      action: PaymentActions.SUCCESSFUL,
+      captured: true,
+    })
+
+    await run(container)
+
+    expect(workflowEngine.run).not.toHaveBeenCalled()
     expect(await applied()).toBe(3)
   })
 

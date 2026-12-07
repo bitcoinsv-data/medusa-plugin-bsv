@@ -41,6 +41,7 @@ import {
   BsvPaymentData,
   BsvPaymentStatus,
   ChainProviderName,
+  PaymentProviderKeys,
 } from "../types"
 import {
   deriveAddress,
@@ -56,8 +57,9 @@ import { ChainReader, HistoryAnswer } from "../utils/chain/reader"
 import { DEFAULT_PRICE_PROVIDERS, PriceUnavailableError, RateClient } from "../utils/rates"
 import { IDLE_CHECK_MS } from "./checker"
 import { isOver, isShort, outputConfirmations, roundFiat } from "./ledger"
-import { bindContainer, sharedStore } from "./runtime"
-import { Settings, settingsFor, validateOptions } from "./settings"
+import { raiseAlert } from "./alerts"
+import { appContainer, bindContainer, sharedStore } from "./runtime"
+import { bsvProviders, deprecationWarning, Settings, settingsFor, validateOptions, watchDaysWarning } from "./settings"
 
 /**
  * Payment session statuses a webhook can still move forward, used to narrow
@@ -143,6 +145,18 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     // The payment module's container carries Medusa's shared database
     // connection; the job and the routes hand it over too.
     bindContainer(container)
+
+    const deprecated = deprecationWarning(options)
+
+    if (deprecated) {
+      this.logger_.warn(deprecated)
+    }
+
+    const shortWatch = watchDaysWarning(options)
+
+    if (shortWatch) {
+      this.logger_.warn(shortWatch)
+    }
   }
 
   get requiredConfirmations(): number {
@@ -360,6 +374,19 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
    * does not return the money. Such an address keeps being watched.
    */
   async cancelPayment(input: CancelPaymentInput): Promise<CancelPaymentOutput> {
+    return await this.cancel_(input, false)
+  }
+
+  /**
+   * Medusa also cancels a payment when authorization fails (a lock timeout,
+   * say) or a cart completion is rolled back, and the order is often placed
+   * on the retry. Only the deletion of the session tells the merchant that
+   * money came in for a session that is gone.
+   */
+  private async cancel_(
+    input: CancelPaymentInput,
+    deleted: boolean
+  ): Promise<CancelPaymentOutput> {
     const key = this.sessionKey_(input)
     const rows = key ? await this.store.listByKey(key) : []
 
@@ -371,7 +398,24 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     const outputs = await this.store.listOutputs(rows.map((row) => row.id))
 
     for (const row of rows) {
-      if (row.canceled_at || row.status === "settled") {
+      if (row.canceled_at) {
+        continue
+      }
+
+      if (row.status === "settled") {
+        // A settled row is never canceled, but money was received for a
+        // session that is being removed.
+        if (deleted && row.paid_satoshis > 0) {
+          await this.alert_({
+            kind: "paid_session_deleted",
+            address: row.id,
+            satoshis: row.paid_satoshis,
+            txid: row.txid,
+            session_id: row.session_id ?? key,
+            message: `A payment was already received for a payment session that was removed; reconcile it. Address ${row.id}, transaction ${row.txid}, ${row.paid_satoshis} satoshis.`,
+          })
+        }
+
         continue
       }
 
@@ -381,9 +425,22 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
 
       if (row.status === "in_progress" || counted.length) {
         for (const output of counted) {
-          this.logger_.error(
-            `A payment was already received for a payment session that was removed; reconcile it. Address ${row.id}, transaction ${output.txid}, ${output.satoshis} satoshis.`
-          )
+          if (!deleted) {
+            this.logger_.error(
+              `A payment was already received for a payment session that is being canceled. Address ${row.id}, transaction ${output.txid}, ${output.satoshis} satoshis. The address stays watched.`
+            )
+
+            continue
+          }
+
+          await this.alert_({
+            kind: "paid_session_deleted",
+            address: row.id,
+            satoshis: output.satoshis,
+            txid: output.txid,
+            session_id: row.session_id ?? key,
+            message: `A payment was already received for a payment session that was removed; reconcile it. Address ${row.id}, transaction ${output.txid}, ${output.satoshis} satoshis.`,
+          })
         }
 
         continue
@@ -404,7 +461,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
   }
 
   async deletePayment(input: DeletePaymentInput): Promise<DeletePaymentOutput> {
-    return await this.cancelPayment(input)
+    return await this.cancel_(input, true)
   }
 
   /**
@@ -446,16 +503,6 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     await this.persistSessionData_(sessionId, updated)
 
     const current = rows.find((item) => item.id === row.id) ?? row
-
-    if (
-      current.status === "settled" &&
-      current.observed_seq > current.applied_seq &&
-      isOver(current, this.settings_)
-    ) {
-      this.logger_.warn(
-        `BSV payment on ${address} overpaid: received ${current.paid_fiat} ${updated.currency_code} for ${current.fiat_amount} ${updated.currency_code}. Refund the difference from your wallet.`
-      )
-    }
 
     const webhookData = {
       session_id: sessionId,
@@ -543,6 +590,42 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       this.logger_.warn(
         `Could not record the BSV payment on payment session ${sessionId}: ${(error as Error).message}`
       )
+    }
+  }
+
+  /** Raises a merchant alert: log, event and admin feed. Never throws. */
+  protected alert_(alert: Parameters<typeof raiseAlert>[1]): Promise<boolean> {
+    return raiseAlert(
+      {
+        provider: this.providerName_(),
+        store: this.store,
+        logger: this.logger_,
+      },
+      alert
+    )
+  }
+
+  /**
+   * The name Medusa gives this provider (`bsv_<id>`), found in the config
+   * through the first container a job or route handed over. The provider is
+   * not told its own id, so the default is used until then.
+   */
+  private providerName_(): string {
+    const fallback = `bsv_${PaymentProviderKeys.BSV}`
+    const app = appContainer()
+
+    if (!app) {
+      return fallback
+    }
+
+    try {
+      const mine = bsvProviders(app as never).filter(
+        (provider) => provider.options.xpub === this.options_.xpub
+      )
+
+      return mine.length === 1 ? mine[0].hookName : fallback
+    } catch {
+      return fallback
     }
   }
 
@@ -646,6 +729,10 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
           last_emitted_at: null,
           observed_at: null,
           requote_pending: false,
+          last_watch_at: null,
+          watch_done_at: null,
+          missing_reads: 0,
+          invalid_at: null,
         }
 
         // The skips of this issuance count as used in the gap check below.
@@ -904,6 +991,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
 
       underpaid: false,
       overpaid: settledRows.some((row) => isOver(row, this.settings_)),
+      invalid: rows.some((row) => Boolean(row.invalid_at)),
       late_outputs: payments.flatMap((payment) => payment.late_outputs ?? []),
       rejected_outputs: rejected,
       credits: this.credits_(),
@@ -999,6 +1087,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       paid_fiat: row.paid_fiat,
       txid: row.txid,
       canceled: Boolean(row.canceled_at),
+      invalid: Boolean(row.invalid_at),
       outputs: counted.map((output) => ref(output, tip)),
       late_outputs: outputs
         .filter((output) => output.kind === "late" || output.kind === "before_issue")

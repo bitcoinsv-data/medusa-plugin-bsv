@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.1 (2026-12-07)
+
+Safety release. Each change follows an established payment processor.
+
+- `paymentTolerance`, in percent from 0 to 100 (default 0), replaces the fraction `underpaymentTolerance`. Source: the BTCPay Server `paymentTolerance` setting. The old option keeps working when the new one is not set, and the server logs a deprecation warning once at start (removal in 2.0.0). Setting both is an options error.
+- `overpaymentTolerance` now defaults to 0, so any excess shows the **Overpaid** flag. Source: the BTCPay Server exception "Paid over". The option stays.
+- Every settled payment is read by transaction id every 2 minutes (one batched read for all due payments) until it has 6 confirmations (source: BitPay credits a merchant after six confirmations). If no data service finds its transaction on 3 reads in a row, at least 2 minutes apart, and at least two different services answer that they do not have it, the payment is marked invalid (source: the BTCPay Server **Invalid** state) and the admin order widget shows it. The mark is cleared if the transaction is found again. Medusa's payment and order status are never changed. New columns on `bsv_payment_address`: run `npx medusa db:migrate`.
+- Alerts for unusual payments: invalid, money for a deleted payment session, money whose order was not placed in 3 days, late or extra money on a settled or canceled address, and overpayments. Each one is an error line in the log, an event `bsv.payment.attention` and an admin feed notification, once per payment and kind (source: BTCPay Server's Unusual invoices and notifications). The deleted-session alert is raised when the session is deleted, not when a payment is only canceled.
+- The overpayment log line is now an alert, raised when the payment settles.
+
 ## 1.0.0 (2026-12-05)
 
 First release.
