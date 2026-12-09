@@ -13,8 +13,10 @@ export interface AppContainer {
 
 interface Runtime {
   connection?: Connection
-  /** The first full container this process sees, for the event bus and the notification module. */
+  /** The first full container this process sees, for the event bus. */
   app?: AppContainer
+  /** Why Medusa last refused to place the order of an address, by address. */
+  placeFailures?: Map<string, string>
 }
 
 // One runtime per process, even if Medusa loads the provider, the job and the
@@ -90,4 +92,22 @@ export function hasConnection(): boolean {
 /** A container that can resolve Medusa's modules, once a job, route or subscriber has run in this process. */
 export function appContainer(): AppContainer | undefined {
   return runtime().app
+}
+
+/** Keeps the reason Medusa gave when it would not place the order of a paid address. */
+export function recordPlaceFailure(address: string, error: unknown): void {
+  const state = runtime()
+
+  state.placeFailures ??= new Map()
+  state.placeFailures.set(address, error instanceof Error ? error.message : String(error))
+}
+
+/** The reason of the last refusal for an address, if this process saw one. */
+export function placeFailure(address: string): string | undefined {
+  return runtime().placeFailures?.get(address)
+}
+
+/** Forgets the reason once Medusa placed the order. */
+export function clearPlaceFailure(address: string): void {
+  runtime().placeFailures?.delete(address)
 }

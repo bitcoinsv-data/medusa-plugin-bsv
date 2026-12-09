@@ -1,7 +1,8 @@
+import { Utils } from "@bsv/sdk"
 import { PaymentActions, PaymentSessionStatus } from "@medusajs/framework/utils"
 
 import { MemoryStore } from "../../../../modules/bsv-payment/__tests__/memory-store"
-import { electrumFor } from "../settings"
+import { deprecationWarning, electrumFor, networkFor } from "../settings"
 import { PriceUnavailableError } from "../../utils/rates"
 import BsvProviderService from "../../services/bsv-provider"
 import { BsvOptions, BsvPaymentData, BsvPaymentStatus } from "../../types"
@@ -9,6 +10,7 @@ import {
   account,
   addressAt,
   baseOptions,
+  buildContainer,
   buildProvider,
   buildRates,
   buildReader,
@@ -32,6 +34,22 @@ describe("BsvProviderService", () => {
       ).toThrow(/xpub is required/)
     })
 
+    it("accepts a test network key (tpub) and runs the provider on the test network", () => {
+      const tpub = Utils.toBase58Check(
+        Utils.fromBase58Check(XPUB, undefined, 4).data as number[],
+        [0x04, 0x35, 0x87, 0xcf]
+      )
+
+      expect(() => BsvProviderService.validateOptions({ xpub: tpub })).not.toThrow()
+      expect(networkFor({ xpub: tpub })).toBe("test")
+      expect(networkFor({ xpub: XPUB })).toBe("main")
+      expect(electrumFor({ xpub: tpub, electrum: {} })).toBe(false)
+      expect(electrumFor({ xpub: tpub, electrum: { servers: ["wss://test.example:1"] } })).toEqual({
+        servers: ["wss://test.example:1"],
+        maxSubscriptions: 1000,
+      })
+    })
+
     it("refuses a private key without repeating it", () => {
       const xprv =
         "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi"
@@ -40,7 +58,7 @@ describe("BsvProviderService", () => {
         BsvProviderService.validateOptions({ xpub: xprv })
         throw new Error("should have thrown")
       } catch (error) {
-        expect((error as Error).message).toMatch(/not the private key/)
+        expect((error as Error).message).toMatch(/^Invalid wallet format: .*private key/)
         expect((error as Error).message).not.toContain(xprv)
       }
     })
@@ -48,15 +66,15 @@ describe("BsvProviderService", () => {
     it("refuses a key that is not valid", () => {
       expect(() =>
         BsvProviderService.validateOptions({ xpub: "xpub123" })
-      ).toThrow(/not valid/)
+      ).toThrow(/^Invalid wallet format: /)
     })
 
-    it("refuses a key that is not an account key", () => {
+    it("accepts a key at any depth", () => {
       expect(() =>
         BsvProviderService.validateOptions({
           xpub: "xpub68Gmy5EdvgibQVfPdqkBBCHxA5htiqg55crXYuXoQRKfDBFA1WEjWgP6LHhwBZeNK1VTsfTFUHCdrfp1bgwQ9xv5ski8PX9rL2dZXvgGDnw",
         })
-      ).toThrow(/depth/)
+      ).not.toThrow()
     })
 
     it("accepts a good key", () => {
@@ -66,13 +84,49 @@ describe("BsvProviderService", () => {
     it("rejects a confirmation threshold above the final count", () => {
       expect(() =>
         BsvProviderService.validateOptions({ ...baseOptions, confirmations: 3 as never })
-      ).toThrow(/must be 1 or 2/)
+      ).toThrow("The BSV provider's confirmations option must be 0, 1, or 2")
     })
 
-    it("refuses 0 confirmations", () => {
+    it("accepts 0, 1 and 2 confirmations", () => {
+      for (const confirmations of [0, 1, 2] as const) {
+        expect(() =>
+          BsvProviderService.validateOptions({ ...baseOptions, confirmations })
+        ).not.toThrow()
+      }
+    })
+
+    it("keeps the deprecated underpaymentTolerance working, and paymentTolerance wins when both are set", () => {
       expect(() =>
-        BsvProviderService.validateOptions({ ...baseOptions, confirmations: 0 as never })
-      ).toThrow(/must be 1 or 2/)
+        BsvProviderService.validateOptions({ ...baseOptions, underpaymentTolerance: 0.01 })
+      ).not.toThrow()
+      expect(() =>
+        BsvProviderService.validateOptions({
+          ...baseOptions,
+          paymentTolerance: 2,
+          underpaymentTolerance: 0.01,
+        })
+      ).not.toThrow()
+      expect(buildProvider({ paymentTolerance: 2, underpaymentTolerance: 0.01 }).provider.underpaymentTolerance).toBe(0.02)
+      expect(buildProvider({ underpaymentTolerance: 0.01 }).provider.underpaymentTolerance).toBe(0.01)
+    })
+
+    it("logs one warning at start for the deprecated option, and none otherwise", () => {
+      const message = "The `underpaymentTolerance` option is deprecated. Please use `paymentTolerance` instead."
+      const old = buildProvider({ underpaymentTolerance: 0.01 })
+
+      expect(old.container.logger.warn).toHaveBeenCalledTimes(1)
+      expect(old.container.logger.warn).toHaveBeenCalledWith(message)
+      expect(deprecationWarning({ ...baseOptions, paymentTolerance: 1, underpaymentTolerance: 0.01 })).toBe(message)
+      expect(buildProvider({ paymentTolerance: 1 }).container.logger.warn).not.toHaveBeenCalled()
+      expect(buildProvider({}).container.logger.warn).not.toHaveBeenCalled()
+    })
+
+    it("no longer warns about a short watchDays", () => {
+      expect(buildProvider({ watchDays: 0.01 }).container.logger.warn).not.toHaveBeenCalled()
+    })
+
+    it("defaults the overpaymentTolerance to 0.05", () => {
+      expect(buildProvider({}).provider.overpaymentTolerance).toBe(0.05)
     })
 
     it("rejects a tolerance outside of 0-1", () => {
@@ -89,7 +143,7 @@ describe("BsvProviderService", () => {
       ]) {
         expect(() =>
           BsvProviderService.validateOptions({ ...baseOptions, chainProviders: list as never })
-        ).toThrow(/at least two in chainProviders/)
+        ).toThrow("The BSV provider's chainProviders option needs at least two different services")
       }
 
       expect(() =>
@@ -126,8 +180,9 @@ describe("BsvProviderService", () => {
     const check = (electrum: unknown) =>
       BsvProviderService.validateOptions({ ...baseOptions, electrum: electrum as never })
 
-    it("is on by default and can be turned off", () => {
-      expect(electrumFor(baseOptions)).toEqual({
+    it("is off by default, and `electrum: {}` turns it on with the default server", () => {
+      expect(electrumFor(baseOptions)).toBe(false)
+      expect(electrumFor({ ...baseOptions, electrum: {} })).toEqual({
         servers: ["wss://sv2.satoshi.io:50004"],
         maxSubscriptions: 1000,
       })
@@ -257,9 +312,8 @@ describe("BsvProviderService", () => {
       const result = await provider.initiatePayment(input)
 
       expect(result.id).toEqual(addressAt(1))
-      expect(container.logger.warn).toHaveBeenCalledWith(
-        "BSV address at index 0 already has transactions (whatsonchain). Skipping it."
-      )
+      expect(container.logger.warn).not.toHaveBeenCalled()
+      expect(container.logger.error).not.toHaveBeenCalled()
       expect(reader.addressHistory).toHaveBeenCalledTimes(1)
     })
 
@@ -283,39 +337,45 @@ describe("BsvProviderService", () => {
       expect(await store.peekNextIndex(account.id)).toBe(1)
     })
 
-    it("refuses when two data services list transactions for the next 20 addresses", async () => {
-      const { provider, reader } = buildProvider({}, { reader: buildReader(() => true) })
+    it("a wallet used elsewhere does not block checkout: 25 used addresses are passed over, with no log line", async () => {
+      const used = new Set(Array.from({ length: 25 }, (_, i) => addressAt(i)))
+      const { provider, container, store } = buildProvider({}, { reader: buildReader((a) => used.has(a)) })
+
+      expect((await provider.initiatePayment(input)).id).toEqual(addressAt(25))
+      expect(container.logger.warn).not.toHaveBeenCalled()
+      expect(container.logger.error).not.toHaveBeenCalled()
+      expect(await store.peekNextIndex(account.id)).toBe(26)
+    })
+
+    it("shows the shopper the payment service text, and logs the reason, when no address can be handed out", async () => {
+      const { provider, container } = buildProvider({}, { reader: buildReader(() => true) })
 
       await expect(provider.initiatePayment(input)).rejects.toThrow(
-        "The next 20 addresses of this account already have transactions. Paste the extended public key of an account that only this store uses."
+        "The payment service is not available. Please try again shortly."
       )
-      // One look-ahead call, then a second opinion from the other services.
-      expect(reader.addressHistory).toHaveBeenCalledTimes(2)
-      expect(reader.addressHistory.mock.calls[1][1]).toEqual({ notFrom: ["whatsonchain"] })
+      expect(container.logger.error).toHaveBeenCalledWith("BSV could not start: no unused address was found")
     })
 
-    it("one service listing transactions for every address cannot refuse payments", async () => {
-      // The first service lists history for everything; the others list none.
-      const { provider, container } = buildProvider(
-        {},
-        { reader: buildReader((_a, notFrom) => !notFrom.length) }
-      )
+    it("shows the same text, and logs the reason, when the address cannot be written", async () => {
+      const { provider, store, container } = buildProvider()
 
-      const result = await provider.initiatePayment(input)
+      jest.spyOn(store, "insertAddress").mockRejectedValue(new Error("connection lost"))
 
-      expect(result.id).toEqual(addressAt(0))
-      expect(container.logger.warn).toHaveBeenCalledWith(
-        expect.stringMatching(/no other data service confirmed it for the address at index 0/)
+      await expect(provider.initiatePayment(input)).rejects.toThrow(
+        "The payment service is not available. Please try again shortly."
       )
+      expect(container.logger.error).toHaveBeenCalledWith("BSV could not start: connection lost")
     })
 
-    it("hands out the first skipped address when no other service can give a second opinion", async () => {
-      const { provider } = buildProvider(
-        {},
-        { reader: buildReader((_a, notFrom) => (notFrom.length ? undefined : true)) }
-      )
+    it("no longer asks a second opinion of the other services", async () => {
+      const used = new Set(Array.from({ length: 25 }, (_, i) => addressAt(i)))
+      const { provider, reader } = buildProvider({}, { reader: buildReader((a) => used.has(a)) })
 
-      expect((await provider.initiatePayment(input)).id).toEqual(addressAt(0))
+      await provider.initiatePayment(input)
+
+      for (const call of reader.addressHistory.mock.calls) {
+        expect(call[1]).toBeUndefined()
+      }
     })
 
     it("a service whose used flag says true for every address does not block payments", async () => {
@@ -368,33 +428,6 @@ describe("BsvProviderService", () => {
       expect((await provider.initiatePayment(input)).id).toEqual(addressAt(1))
     })
 
-    it("a second opinion Bitails stops giving hands out the first address it did not confirm", async () => {
-      // WhatsOnChain lists every address; Bitails confirms 0 to 14, then fails.
-      const { fetch } = mockFetch({
-        [`${WOC}/addresses/history/all`]: (_url, init) => ({
-          body: (JSON.parse(String(init.body)).addresses as string[]).map((address) => ({
-            address,
-            confirmed: { result: [{ tx_hash: "bb".repeat(32), height: 900_000 }], error: "" },
-            unconfirmed: { result: [], error: "" },
-          })),
-        }),
-        [`${BITAILS}/address/`]: bitailsBy((index) => (index < 15 ? "used" : "fail")),
-      })
-      const { reader } = buildChainReader({
-        providers: [
-          { name: "whatsonchain", baseUrl: WOC },
-          { name: "bitails", baseUrl: BITAILS },
-        ],
-        fetch,
-      })
-      const { provider, container } = buildProvider({}, { reader })
-
-      expect((await provider.initiatePayment(input)).id).toEqual(addressAt(15))
-      expect(container.logger.warn).toHaveBeenCalledWith(
-        expect.stringMatching(/no other data service confirmed it for the address at index 15/)
-      )
-    })
-
     it("on Bitails alone, n skipped addresses cost n+1 calls", async () => {
       const { fetch, calls } = mockFetch({
         [`${BITAILS}/address/`]: (url) => {
@@ -409,237 +442,6 @@ describe("BsvProviderService", () => {
 
       expect((await provider.initiatePayment(input)).id).toEqual(addressAt(3))
       expect(calls).toHaveLength(4)
-    })
-
-    it("a refusal costs one look-ahead call and a second opinion of up to 20 Bitails calls", async () => {
-      const { fetch, calls } = mockFetch({
-        [`${WOC}/addresses/history/all`]: (_url, init) => ({
-          body: (JSON.parse(String(init.body)).addresses as string[]).map((address) => ({
-            address,
-            confirmed: { result: [{ tx_hash: "bb".repeat(32), height: 900_000 }], error: "" },
-            unconfirmed: { result: [], error: "" },
-          })),
-        }),
-        [`${BITAILS}/address/`]: bitailsBy(() => "used"),
-      })
-      const { reader } = buildChainReader({
-        providers: [
-          { name: "whatsonchain", baseUrl: WOC },
-          { name: "bitails", baseUrl: BITAILS },
-        ],
-        fetch,
-      })
-      const { provider } = buildProvider({}, { reader })
-
-      await expect(provider.initiatePayment(input)).rejects.toThrow(/next 20 addresses of this account/)
-      expect(calls.filter((call) => call.url.startsWith(WOC))).toHaveLength(1)
-      expect(calls.filter((call) => call.url.startsWith(BITAILS))).toHaveLength(20)
-    })
-
-    describe("gap warning", () => {
-      const checkout = (provider: BsvProviderService, n: number) =>
-        provider.initiatePayment({
-          amount: 100,
-          currency_code: "usd",
-          data: { session_id: `payses_${n}` },
-          context: { idempotency_key: `payses_${n}` },
-        })
-      const gapWarnings = (container: { logger: { warn: jest.Mock } }) =>
-        container.logger.warn.mock.calls.map((call) => String(call[0])).filter((text) => /gap limit/.test(text))
-      const pay = (store: MemoryStore, index: number) =>
-        store.claimOutput({
-          id: `paid${index}:0`, txid: `paid${index}`, vout: 0, address: addressAt(index), satoshis: 1,
-          block_height: 1, first_seen_at: Date.now(), reported_by: "x", kind: "counted",
-        })
-
-      it("warns once, for the first address handed out after 20 unused ones, and again after a payment", async () => {
-        const { provider, store, container } = buildProvider({}, { reader: buildReader(() => false) })
-
-        for (let n = 0; n < 20; n += 1) {
-          await checkout(provider, n)
-        }
-        expect(gapWarnings(container)).toEqual([])
-
-        expect((await checkout(provider, 20)).id).toEqual(addressAt(20))
-        expect(gapWarnings(container)).toEqual([
-          "BSV address number 20 was handed out, and the 20 addresses before it (numbers 0 to 19) have no payment we know of. Wallets stop scanning after 20 unused addresses, so raise your wallet's gap limit or rescan the account to see payments to address 20 and later ones.",
-        ])
-
-        // Later addresses of the same run, also after a restart, add nothing.
-        await checkout(provider, 21)
-        const restarted = buildProvider({}, { store, reader: buildReader(() => false) })
-
-        await checkout(restarted.provider, 22)
-        expect(gapWarnings(container)).toHaveLength(1)
-        expect(gapWarnings(restarted.container)).toEqual([])
-
-        // Address 22 is paid; the next run is counted from 23.
-        await pay(store, 22)
-        for (let n = 23; n < 43; n += 1) {
-          await checkout(restarted.provider, n)
-        }
-        expect(gapWarnings(restarted.container)).toEqual([])
-
-        await checkout(restarted.provider, 43)
-        expect(gapWarnings(restarted.container)).toEqual([
-          expect.stringMatching(/^BSV address number 43 was handed out, and the 20 addresses before it \(numbers 23 to 42\)/),
-        ])
-      })
-
-      it("a payment that comes after the warning does not take it back", async () => {
-        const { provider, store, container } = buildProvider({}, { reader: buildReader(() => false) })
-
-        for (let n = 0; n < 20; n += 1) {
-          await checkout(provider, n)
-        }
-        // The first address beyond the reach of a wallet that stops after 20 is paid at once.
-        await checkout(provider, 20)
-        await pay(store, 20)
-
-        expect(gapWarnings(container)).toHaveLength(1)
-      })
-
-      it("records skipped addresses as used, so a wallet used before gets no warning", async () => {
-        // The wallet already used 0 to 14.
-        const used = new Set(Array.from({ length: 15 }, (_, i) => addressAt(i)))
-        const { provider, store, container } = buildProvider({}, { reader: buildReader((a) => used.has(a)) })
-
-        expect((await checkout(provider, 0)).id).toEqual(addressAt(15))
-        expect([...store.skipped.values()].map((item) => [item.derivation_index, item.reported_by])).toEqual(
-          Array.from({ length: 15 }, (_, i) => [i, "whatsonchain"])
-        )
-
-        for (let n = 1; n < 20; n += 1) {
-          await checkout(provider, n)
-        }
-        expect(gapWarnings(container)).toEqual([])
-
-        await checkout(provider, 20)
-        expect(gapWarnings(container)).toEqual([
-          expect.stringMatching(/^BSV address number 35 was handed out, and the 20 addresses before it \(numbers 15 to 34\)/),
-        ])
-      })
-
-      it("a skip no other service confirmed counts as unused", async () => {
-        // The first service lists history for every address; the others list none.
-        const { provider, store, container } = buildProvider(
-          {},
-          { reader: buildReader((_a, notFrom) => !notFrom.length) }
-        )
-
-        expect((await checkout(provider, 0)).id).toEqual(addressAt(0))
-        expect(store.skipped.size).toBe(0)
-        expect(gapWarnings(container)).toEqual([])
-
-        // The next checkout skips 20 to 39 the same way and hands out 20: a wallet
-        // that stops after 20 unused addresses never reaches it.
-        expect((await checkout(provider, 1)).id).toEqual(addressAt(20))
-        expect(gapWarnings(container)).toEqual([
-          expect.stringMatching(/^BSV address number 20 was handed out, and the 20 addresses before it \(numbers 0 to 19\)/),
-        ])
-      })
-
-      it("records the skips another service confirmed when it still hands out an address", async () => {
-        // The first service lists history for every address; another confirms 0 to 14.
-        const confirmed = new Set(Array.from({ length: 15 }, (_, i) => addressAt(i)))
-        const { provider, store } = buildProvider(
-          {},
-          { reader: buildReader((a, notFrom) => (notFrom.length ? confirmed.has(a) : true)) }
-        )
-
-        expect((await checkout(provider, 0)).id).toEqual(addressAt(15))
-        expect([...store.skipped.values()].map((item) => item.derivation_index)).toEqual(
-          Array.from({ length: 15 }, (_, i) => i)
-        )
-      })
-
-      it("a payment inside a run already warned about starts a new run with its own warning", async () => {
-        const { provider, store, container } = buildProvider({}, { reader: buildReader(() => false) })
-
-        for (let n = 0; n < 26; n += 1) {
-          await checkout(provider, n)
-        }
-        expect(gapWarnings(container)).toHaveLength(1)
-
-        // A late payment to address 21: the unused run now starts at 22.
-        await pay(store, 21)
-        for (let n = 26; n < 42; n += 1) {
-          await checkout(provider, n)
-        }
-        expect(gapWarnings(container)).toHaveLength(1)
-
-        await checkout(provider, 42)
-        expect(gapWarnings(container)[1]).toMatch(
-          /^BSV address number 42 was handed out, and the 20 addresses before it \(numbers 22 to 41\)/
-        )
-      })
-
-      it("a gap check that fails is made again by the next address of the run", async () => {
-        const { provider, store, container } = buildProvider({}, { reader: buildReader(() => false) })
-
-        for (let n = 0; n < 20; n += 1) {
-          await checkout(provider, n)
-        }
-        jest.spyOn(store, "lastUsedBelow").mockRejectedValueOnce(new Error("connection lost"))
-        await checkout(provider, 20)
-        expect(gapWarnings(container)).toEqual([])
-
-        await checkout(provider, 21)
-        expect(gapWarnings(container)).toEqual([
-          expect.stringMatching(/^BSV address number 21 was handed out, and the 21 addresses before it \(numbers 0 to 20\)/),
-        ])
-      })
-
-      it("keeps the skips another service confirmed, and those of a refusal", async () => {
-        const { provider, store } = buildProvider({}, { reader: buildReader(() => true) })
-
-        await expect(checkout(provider, 0)).rejects.toThrow(/next 20 addresses of this account/)
-        expect([...store.skipped.values()].map((item) => item.derivation_index)).toEqual(
-          Array.from({ length: 20 }, (_, i) => i)
-        )
-      })
-
-      it("an index that was never handed out counts as unused", async () => {
-        const { provider, store, container } = buildProvider({}, { reader: buildReader(() => false) })
-        const insert = store.insertAddress.bind(store)
-
-        // The first issuance fails after it took index 0.
-        jest.spyOn(store, "insertAddress").mockRejectedValueOnce(new Error("connection lost")).mockImplementation(insert)
-        await expect(checkout(provider, 0)).rejects.toThrow("connection lost")
-
-        for (let n = 1; n < 20; n += 1) {
-          await checkout(provider, n)
-        }
-        expect(gapWarnings(container)).toEqual([])
-
-        expect((await checkout(provider, 20)).id).toEqual(addressAt(20))
-        expect(gapWarnings(container)).toEqual([
-          expect.stringMatching(/\(numbers 0 to 19\)/),
-        ])
-      })
-
-      it("a gap check that fails does not fail the checkout", async () => {
-        const { provider, store, container } = buildProvider({}, { reader: buildReader(() => false) })
-
-        jest.spyOn(store, "lastUsedBelow").mockRejectedValue(new Error("connection lost"))
-
-        expect((await checkout(provider, 0)).id).toEqual(addressAt(0))
-        expect(container.logger.error).toHaveBeenCalledWith(
-          "The gap check for BSV address number 0 failed: connection lost"
-        )
-      })
-
-      it("a skip record that cannot be written does not fail the checkout", async () => {
-        const used = new Set([addressAt(0)])
-        const { provider, store, container } = buildProvider({}, { reader: buildReader((a) => used.has(a)) })
-
-        jest.spyOn(store, "recordSkipped").mockRejectedValue(new Error("connection lost"))
-
-        expect((await checkout(provider, 0)).id).toEqual(addressAt(1))
-        expect(container.logger.error).toHaveBeenCalledWith(
-          "Could not record 1 skipped BSV addresses for the gap check: connection lost"
-        )
-      })
     })
 
     it("skips addresses this store already handed out without asking, and without counting them", async () => {
@@ -886,7 +688,7 @@ describe("BsvProviderService", () => {
       )
     })
 
-    it("lists an address of another session as rejected and does not count it", async () => {
+    it("does not count the outputs of an address that belongs to another session, and logs nothing", async () => {
       const { provider, store, container } = buildProvider()
 
       await seed(
@@ -913,15 +715,11 @@ describe("BsvProviderService", () => {
       const result = await provider.getPaymentStatus(sessionInput({ address: NEXT() }))
 
       expect(result.status).toEqual(PaymentSessionStatus.PENDING)
-      expect((result.data as BsvPaymentData).rejected_outputs).toEqual([
-        expect.objectContaining({ txid: "txA", vout: 0, satoshis: 100_000 }),
-      ])
-      expect(container.logger.error).toHaveBeenCalledWith(
-        expect.stringContaining("another session")
-      )
+      expect((result.data as BsvPaymentData).paid_fiat).toBe(0)
+      expect(container.logger.error).not.toHaveBeenCalled()
     })
 
-    it("shows late and before-issue outputs for manual reconciliation", async () => {
+    it("keeps the lists of outputs out of the session data", async () => {
       const { provider, store } = buildProvider()
 
       await seed(store, settledRow())
@@ -937,11 +735,23 @@ describe("BsvProviderService", () => {
         kind: "late",
       })
 
-      const result = await provider.getPaymentStatus(sessionInput())
+      const data = (await provider.getPaymentStatus(sessionInput())).data as Record<string, any>
 
-      expect((result.data as BsvPaymentData).late_outputs).toEqual([
-        expect.objectContaining({ txid: "txL", satoshis: 5_000, confirmations: 0 }),
-      ])
+      expect(Object.keys(data).sort()).toEqual(
+        [
+          "address", "amount_bsv", "bsv_price", "canceled_at", "captured_at", "confirmations",
+          "credits", "currency_code", "expected_fiat", "expected_satoshis", "fiat_amount",
+          "invalid", "overpaid", "paid_fiat", "paid_satoshis", "payment_status", "payment_uri",
+          "payments", "price_locked_until", "required_confirmations", "session_id", "txid",
+          "underpaid",
+        ].sort()
+      )
+      expect(Object.keys(data.payments[0]).sort()).toEqual(
+        [
+          "address", "bsv_price", "confirmations", "expected_fiat", "expected_satoshis",
+          "paid_fiat", "paid_satoshis", "payment_status", "price_locked_until", "txid",
+        ].sort()
+      )
     })
   })
 
@@ -1419,26 +1229,76 @@ describe("BsvProviderService", () => {
       return ((await provider.getPaymentStatus(sessionInput())).data as BsvPaymentData).credits
     }
 
-    it("shows the WhatsOnChain credit by default", async () => {
-      expect(await creditsOf({})).toEqual(["Powered by WhatsOnChain"])
+    it("shows the CoinGecko credit when CoinGecko gave the price", async () => {
+      const { provider, store } = buildProvider()
+
+      await seed(store, row({ price_source: "coingecko" }))
+
+      expect(
+        ((await provider.getPaymentStatus(sessionInput())).data as BsvPaymentData).credits
+      ).toEqual(["Powered by CoinGecko"])
     })
 
-    it("still shows it when only the chain entry has a key, because prices use it without one", async () => {
-      expect(
-        await creditsOf({ chainProviders: [{ name: "whatsonchain", apiKey: "k" }] })
-      ).toEqual(["Powered by WhatsOnChain"])
+    it("shows no credit for another price source, and none for WhatsOnChain", async () => {
+      expect(await creditsOf({})).toEqual([])
+      expect(await creditsOf({ chainProviders: ["whatsonchain", "bitails"], priceProviders: ["whatsonchain"] })).toEqual([])
+    })
+  })
+
+  describe("test mode: a tpub key", () => {
+    const tpub = Utils.toBase58Check(
+      Utils.fromBase58Check(XPUB, undefined, 4).data as number[],
+      [0x04, 0x35, 0x87, 0xcf]
+    )
+    const input = {
+      amount: 100,
+      currency_code: "usd",
+      data: { session_id: "payses_1" },
+      context: { idempotency_key: "payses_1" },
+    }
+
+    it("hands out test network addresses, and the same account on the live network gets its own", async () => {
+      const test = buildProvider({ xpub: tpub })
+      const live = buildProvider({})
+      const result = await test.provider.initiatePayment(input)
+      const data = result.data as BsvPaymentData
+
+      expect(result.id).toMatch(/^[mn][1-9A-HJ-NP-Za-km-z]{25,33}$/)
+      expect(data.address).toBe(result.id)
+      expect(data.payment_uri).toBe(`bitcoin:${result.id}?sv&amount=${data.amount_bsv}`)
+      expect((await test.store.getAddress(result.id))!.xpub_id).not.toBe(
+        (live.provider as any).xpub_.id
+      )
     })
 
-    it("drops it when every WhatsOnChain entry has a key or is left out", async () => {
-      expect(
-        await creditsOf({
-          chainProviders: [{ name: "whatsonchain", apiKey: "k" }],
-          priceProviders: ["bananablocks", { name: "whatsonchain", apiKey: "k" }],
-        })
-      ).toEqual([])
-      expect(
-        await creditsOf({ chainProviders: ["bananablocks"], priceProviders: ["bananablocks"] })
-      ).toEqual([])
+    it("reads the test endpoints of the data services and keeps the live price sources", async () => {
+      const provider = new BsvProviderService(buildContainer(), { xpub: tpub })
+
+      ;(provider as any).store_ = new MemoryStore()
+
+      const entries = ((provider as any).reader as { entries: { endpoint: string }[] }).entries
+
+      expect(entries.map((entry) => entry.endpoint)).toEqual([
+        "https://api.whatsonchain.com/v1/bsv/test",
+        "https://test.bananablocks.com/api/v1/bsv/test",
+        "https://test-api.bitails.io",
+      ])
+      expect(provider.requiredConfirmations).toBe(2)
+    })
+
+    it("recognises its own address in a payment event", async () => {
+      const { provider, container } = buildProvider({ xpub: tpub })
+      const result = await provider.initiatePayment(input)
+
+      container.paymentSessionService.list.mockResolvedValue([{ id: "payses_1", data: { address: result.id } }])
+
+      const action = await provider.getWebhookActionAndData({
+        data: { address: result.id },
+        rawData: "" as never,
+        headers: {},
+      } as never)
+
+      expect(action.action).toBe(PaymentActions.PENDING)
     })
   })
 })

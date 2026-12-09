@@ -11,7 +11,6 @@ import {
 } from "./helpers"
 import { scripthashForAddress } from "../../xpub"
 import { ChainReader } from "../reader"
-import { PLUGIN_VERSION } from "../../version"
 
 const txid = "aa".repeat(32)
 const all3 = [
@@ -62,65 +61,22 @@ describe("the capture check with ElectrumR", () => {
     await server.close()
   })
 
-  it("reads ElectrumR first, then WhatsOnChain, and stops at two operators", async () => {
+  it("never reads ElectrumR for a capture: the services in chainProviders answer, in their order", async () => {
     const { fetch, calls } = mockFetch({
       [`${WOC}/txs`]: () => ({ body: [restMined()] }),
       [`${BB}/bsv/main/txs`]: () => ({ body: [restMined()] }),
     })
     const { reader: r } = make({ providers: [...all3], electrum: { servers: [server.url] }, fetch })
-
-    const result = await r.confirmTransactions([txid])
-
-    expect(result.get(txid)!.map((item) => item.operator)).toEqual(["electrumr", "whatsonchain"])
-    expect(calls.map((call) => call.url)).toEqual([`${WOC}/txs`])
-    expect(result.get(txid)![0].fact).toMatchObject({ txid, height: 700, confirmations: 3 })
-  })
-
-  it("sends the client name and the version range", async () => {
-    const { fetch } = mockFetch({ [`${WOC}/txs`]: () => ({ body: [restMined()] }) })
-    const { reader: r } = make({ providers: [...all3], electrum: { servers: [server.url] }, fetch })
-
-    await r.confirmTransactions([txid])
-
-    expect(server.requests[0].params).toEqual([`medusa-plugin-bsv ${PLUGIN_VERSION}`, ["1.4", "1.4.2"]])
-  })
-
-  it("goes on with the services in their order when ElectrumR cannot be reached", async () => {
-    const port = server.port
-
-    await server.close()
-    server = await startElectrum()
-
-    const { fetch, calls } = mockFetch({
-      [`${WOC}/txs`]: () => ({ body: [restMined()] }),
-      [`${BB}/bsv/main/txs`]: () => ({ body: [restMined()] }),
-    })
-    const { reader: r } = make({
-      providers: [...all3],
-      electrum: { servers: [`ws://127.0.0.1:${port}`] },
-      fetch,
-    })
 
     const result = await r.confirmTransactions([txid])
 
     expect(result.get(txid)!.map((item) => item.operator)).toEqual(["whatsonchain", "bananablocks"])
     expect(calls).toHaveLength(2)
+    expect(server.connections).toBe(0)
+    expect(server.requests.some((request) => request.method === "blockchain.transaction.get")).toBe(false)
   })
 
-  it("is one answer, not two, when it is the only one that can answer", async () => {
-    const { fetch } = mockFetch({
-      [`${WOC}/txs`]: () => ({ status: 500 }),
-      [`${BB}/bsv/main`]: () => ({ status: 502 }),
-      [`${BITAILS}/tx/`]: () => ({ status: 404 }),
-    })
-    const { reader: r } = make({ providers: [...all3], electrum: { servers: [server.url] }, fetch })
-
-    const result = await r.confirmTransactions([txid])
-
-    expect(result.get(txid)!.map((item) => item.operator)).toEqual(["electrumr"])
-  })
-
-  it("lets ElectrumR and Bitails agree when both REST services with a shared cache are down", async () => {
+  it("is one answer, not two, when only one service can answer", async () => {
     const { fetch } = mockFetch({
       [`${WOC}/txs`]: () => ({ status: 500 }),
       [`${BB}/bsv/main`]: () => ({ status: 502 }),
@@ -138,7 +94,25 @@ describe("the capture check with ElectrumR", () => {
 
     const result = await r.confirmTransactions([txid])
 
-    expect(result.get(txid)!.map((item) => item.operator)).toEqual(["electrumr", "bitails"])
+    expect(result.get(txid)!.map((item) => item.operator)).toEqual(["bitails"])
+  })
+
+  it("reads an address it announced there first, and never reads it in the sweep", async () => {
+    server.history.set(scripthashForAddress(A1), [{ tx_hash: txid, height: 700 }])
+
+    const { fetch } = mockFetch({ [`${WOC}/addresses/history/all`]: () => ({ body: [] }) })
+    const { reader: r } = make({
+      providers: [{ name: "whatsonchain", baseUrl: WOC }],
+      electrum: { servers: [server.url] },
+      fetch,
+    })
+
+    await r.readAddresses([{ address: A1, script: A1_SCRIPT }])
+    expect(server.connections).toBe(0)
+
+    const seen = await r.readAddresses([{ address: A1, script: A1_SCRIPT }], { electrumFirst: true })
+
+    expect(seen.get(A1)?.reportedBy).toEqual(["electrumr"])
   })
 
   it("stays out of the sweep: addresses, tip and the issuance check never go to ElectrumR", async () => {
@@ -170,18 +144,5 @@ describe("the capture check with ElectrumR", () => {
     expect(server.connections).toBe(0)
   })
 
-  it("falls back to the services in order when ElectrumR stops answering", async () => {
-    const { fetch } = mockFetch({
-      [`${WOC}/txs`]: () => ({ body: [restMined()] }),
-      [`${BB}/bsv/main/txs`]: () => ({ body: [restMined()] }),
-    })
-    const { reader: r } = make({ providers: [...all3], electrum: { servers: [server.url] }, fetch })
 
-    server.state.mute = true
-    r.beginRun()
-
-    const first = await r.confirmTransactions([txid])
-
-    expect(first.get(txid)!.map((item) => item.operator)).toEqual(["whatsonchain", "bananablocks"])
-  })
 })

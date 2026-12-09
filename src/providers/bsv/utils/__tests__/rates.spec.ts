@@ -118,19 +118,6 @@ describe("RateClient", () => {
     expect(calls).toHaveLength(2)
   })
 
-  it("skips the cache when asked for a fresh rate", async () => {
-    const holder: { t?: { now: () => number } } = {}
-    const { client, calls, time } = make({
-      [`${BB}/exchangerate`]: () => bbReply(holder.t!),
-    })
-
-    holder.t = time
-    await client.getRate("eur")
-    await client.getRate("eur", { fresh: true })
-
-    expect(calls).toHaveLength(2)
-  })
-
   it("handles a 400 for an unsupported code and an unparsable body", async () => {
     const { client } = make({
       [`${BB}/exchangerate`]: () => ({ status: 400, body: { error: "bad currency" } }),
@@ -165,5 +152,101 @@ describe("RateClient", () => {
     await client.getRate("usd")
 
     expect(bbCalls()).toBe(2)
+  })
+})
+
+describe("CoinGecko", () => {
+  const CG = "http://cg.test/api/v3"
+  const cgReply = (time: { now: () => number }, price = 21.5, ageMs = 0) => ({
+    body: { "bitcoin-cash-sv": { eur: price, usd: price, last_updated_at: Math.floor((time.now() - ageMs) / 1000) } },
+  })
+
+  it("is the first price source by default, then BananaBlocks", async () => {
+    const { fetch, calls } = mockFetch({
+      "https://api.coingecko.com/api/v3/simple/price": () => ({ status: 503 }),
+      "https://bananablocks.com/api/v1/exchangerate": () => ({ status: 503 }),
+    })
+    const client = new RateClient({ store: new MemoryStore(), fetch, logger: { warn: jest.fn() } })
+
+    await expect(client.getRate("eur")).rejects.toBeInstanceOf(PriceUnavailableError)
+    expect(calls.map((call) => call.url.split("?")[0])).toEqual([
+      "https://api.coingecko.com/api/v3/simple/price",
+      "https://bananablocks.com/api/v1/exchangerate",
+    ])
+  })
+
+  it("reads the simple price of Bitcoin SV, and its time in seconds", async () => {
+    const holder: { t?: { now: () => number } } = {}
+    const { client, calls, time } = make(
+      { [`${CG}/simple/price`]: () => cgReply(holder.t!) },
+      [{ name: "coingecko", baseUrl: CG }, "bananablocks"]
+    )
+
+    holder.t = time
+
+    const rate = await client.getRate("EUR")
+
+    expect(rate).toEqual({ price: 21.5, source: "coingecko", time: Math.floor(time.now() / 1000) * 1000 })
+    expect(calls[0].url).toBe(
+      `${CG}/simple/price?ids=bitcoin-cash-sv&vs_currencies=eur&include_last_updated_at=true`
+    )
+  })
+
+  it("sends a key of the merchant's own account in CoinGecko's header", async () => {
+    const holder: { t?: { now: () => number } } = {}
+    let seen: unknown
+    const { client, time } = make(
+      {
+        [`${CG}/simple/price`]: (_url: string, init: RequestInit) => {
+          seen = init.headers
+
+          return cgReply(holder.t!)
+        },
+      },
+      [{ name: "coingecko", baseUrl: CG, apiKey: "demo-key" }]
+    )
+
+    holder.t = time
+    await client.getRate("usd")
+
+    expect(JSON.stringify(seen)).toContain("x-cg-demo-api-key")
+  })
+
+  it("falls back to BananaBlocks when CoinGecko is down or its answer is stale", async () => {
+    const holder: { t?: { now: () => number } } = {}
+    const { client, time } = make(
+      {
+        [`${CG}/simple/price`]: () => cgReply(holder.t!, 21.5, 11 * 60_000),
+        [`${BB}/exchangerate`]: () => bbReply(holder.t!),
+      },
+      [{ name: "coingecko", baseUrl: CG }, { name: "bananablocks", baseUrl: BB }]
+    )
+
+    holder.t = time
+
+    expect((await client.getRate("eur")).source).toBe("bananablocks")
+  })
+
+  it("quotes more currencies than BananaBlocks does, and refuses one nobody quotes", () => {
+    const { client } = make({}, [{ name: "coingecko", baseUrl: CG }, { name: "bananablocks", baseUrl: BB }])
+    const bananaOnly = make({}, [{ name: "bananablocks", baseUrl: BB }]).client
+
+    expect(client.quotes("sek")).toBe(true)
+    expect(client.quotes("CHF")).toBe(true)
+    expect(client.quotes("kes")).toBe(false)
+    expect(bananaOnly.quotes("sek")).toBe(false)
+    expect(client.currencies).toEqual(expect.arrayContaining(["USD", "EUR", "SEK"]))
+  })
+
+  it("answers nothing for a currency its answer leaves out", async () => {
+    const holder: { t?: { now: () => number } } = {}
+    const { client, time } = make(
+      { [`${CG}/simple/price`]: () => ({ body: { "bitcoin-cash-sv": { last_updated_at: 1 } } }) },
+      [{ name: "coingecko", baseUrl: CG }]
+    )
+
+    holder.t = time
+
+    await expect(client.getRate("eur")).rejects.toBeInstanceOf(PriceUnavailableError)
   })
 })

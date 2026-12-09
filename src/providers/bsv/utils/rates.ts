@@ -5,9 +5,23 @@ import { send } from "./chain/http"
 import { DEFAULT_BASE_URLS } from "./chain/reader"
 import { ChainError } from "./chain/types"
 
-export const DEFAULT_PRICE_PROVIDERS: PriceProviderName[] = [
-  "bananablocks",
-  "whatsonchain",
+/** Where each price source is read. Prices always come from the live services. */
+const PRICE_BASE_URLS: Record<PriceProviderName, string> = {
+  coingecko: "https://api.coingecko.com/api/v3",
+  bananablocks: DEFAULT_BASE_URLS.bananablocks,
+  whatsonchain: DEFAULT_BASE_URLS.whatsonchain,
+}
+
+export const DEFAULT_PRICE_PROVIDERS: PriceProviderName[] = ["coingecko", "bananablocks"]
+
+/** Id of Bitcoin SV on CoinGecko. */
+const COINGECKO_ID = "bitcoin-cash-sv"
+/** Fiat currencies CoinGecko's price route quotes. */
+const COINGECKO_CURRENCIES = [
+  "usd", "aed", "ars", "aud", "bdt", "bhd", "bmd", "brl", "cad", "chf", "clp", "cny",
+  "czk", "dkk", "eur", "gbp", "gel", "hkd", "huf", "idr", "ils", "inr", "jpy", "krw",
+  "kwd", "lkr", "mmk", "mxn", "myr", "ngn", "nok", "nzd", "php", "pkr", "pln", "rub",
+  "sar", "sek", "sgd", "thb", "try", "twd", "uah", "vnd", "zar",
 ]
 
 /** Currencies the BananaBlocks exchange rate route quotes. */
@@ -42,8 +56,9 @@ export interface RatesOptions {
 export class PriceUnavailableError extends Error {}
 
 /**
- * Prices of 1 BSV in fiat. BananaBlocks first, then WhatsOnChain for USD.
- * Rates are cached for a minute per currency and refused when stale.
+ * Prices of 1 BSV in fiat, from the sources in the order they are listed:
+ * CoinGecko first, then BananaBlocks by default. Rates are cached for a
+ * minute per currency and refused when stale.
  */
 export class RateClient {
   private readonly sources: { config: PriceProviderConfig; guard: ServiceGuard }[]
@@ -77,35 +92,26 @@ export class RateClient {
   quotes(currencyCode: string): boolean {
     const code = currencyCode.toLowerCase()
 
-    return this.sources.some(({ config }) =>
-      (config.name === "bananablocks" ? BANANABLOCKS_CURRENCIES : WHATSONCHAIN_CURRENCIES).includes(code)
-    )
+    return this.sources.some(({ config }) => currenciesOf(config.name).includes(code))
   }
 
   /** Currency codes the enabled sources quote, upper case. */
   get currencies(): string[] {
-    return [...BANANABLOCKS_CURRENCIES].filter((code) => this.quotes(code)).map((code) => code.toUpperCase())
+    return [...new Set(this.sources.flatMap(({ config }) => currenciesOf(config.name)))].map((code) =>
+      code.toUpperCase()
+    )
   }
 
-  /** `fresh` skips the cache, for valuing a payment that has already arrived. */
-  async getRate(currencyCode: string, options: { fresh?: boolean } = {}): Promise<Rate> {
+  async getRate(currencyCode: string): Promise<Rate> {
     const code = currencyCode.toLowerCase()
     const cached = this.cache.get(code)
 
-    if (
-      !options.fresh &&
-      cached &&
-      this.now() - cached.at < CACHE_MS &&
-      this.fresh(cached.rate)
-    ) {
+    if (cached && this.now() - cached.at < CACHE_MS && this.fresh(cached.rate)) {
       return cached.rate
     }
 
     for (const { config, guard } of this.sources) {
-      const supported =
-        config.name === "bananablocks" ? BANANABLOCKS_CURRENCIES : WHATSONCHAIN_CURRENCIES
-
-      if (!supported.includes(code)) {
+      if (!currenciesOf(config.name).includes(code)) {
         continue
       }
 
@@ -142,10 +148,34 @@ export class RateClient {
     guard: ServiceGuard,
     code: string
   ): Promise<Rate | undefined> {
-    const base = (config.baseUrl ?? DEFAULT_BASE_URLS[config.name]).replace(/\/+$/, "")
-    const headers: Record<string, string> = config.apiKey
-      ? { authorization: config.name === "bananablocks" ? `Bearer ${config.apiKey}` : config.apiKey }
-      : {}
+    const base = (config.baseUrl ?? PRICE_BASE_URLS[config.name]).replace(/\/+$/, "")
+    const headers: Record<string, string> = !config.apiKey
+      ? {}
+      : config.name === "coingecko"
+        ? { "x-cg-demo-api-key": config.apiKey }
+        : { authorization: config.name === "bananablocks" ? `Bearer ${config.apiKey}` : config.apiKey }
+
+    if (config.name === "coingecko") {
+      const { body } = await send(
+        this.fetchImpl,
+        guard.hooks(),
+        TIMEOUT_MS,
+        `${base}/simple/price?ids=${COINGECKO_ID}&vs_currencies=${code}&include_last_updated_at=true`,
+        { headers }
+      )
+      const record = (body as Record<string, { last_updated_at?: number } & Record<string, number>>)?.[
+        COINGECKO_ID
+      ]
+      const price = record?.[code]
+      const updated = record?.last_updated_at
+
+      if (typeof price !== "number" || !(price > 0) || typeof updated !== "number") {
+        return undefined
+      }
+
+      // The time is in Unix seconds.
+      return { price, source: "coingecko", time: updated * 1000 }
+    }
 
     if (config.name === "bananablocks") {
       const { body } = await send(
@@ -186,4 +216,12 @@ export class RateClient {
     // The time is in Unix seconds.
     return { price: record.rate, source: "whatsonchain", time: record.time * 1000 }
   }
+}
+
+function currenciesOf(name: PriceProviderName): string[] {
+  return name === "coingecko"
+    ? COINGECKO_CURRENCIES
+    : name === "bananablocks"
+      ? BANANABLOCKS_CURRENCIES
+      : WHATSONCHAIN_CURRENCIES
 }

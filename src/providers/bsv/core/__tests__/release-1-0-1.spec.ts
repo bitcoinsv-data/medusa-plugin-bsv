@@ -54,17 +54,18 @@ describe("M1: paymentTolerance, in percent", () => {
     }
   })
 
-  it("refuses both options together", () => {
-    expect(() =>
-      validateOptions({ ...baseOptions, paymentTolerance: 1, underpaymentTolerance: 0.01 })
-    ).toThrow(/only one of paymentTolerance and underpaymentTolerance/)
+  it("lets paymentTolerance win when both options are set", () => {
+    const both = { ...baseOptions, paymentTolerance: 1, underpaymentTolerance: 0.05 }
+
+    expect(() => validateOptions(both)).not.toThrow()
+    expect(settingsFor(both).underpaymentTolerance).toBe(0.01)
   })
 
-  it("words the deprecation warning as specified", () => {
-    expect(deprecationWarning({ ...baseOptions, underpaymentTolerance: 0.01 })).toBe(
-      "The BSV provider option underpaymentTolerance is deprecated and will be removed in 2.0.0. Your value 0.01 lets 1 % of an order go unpaid. Use paymentTolerance, in percent (for example 1 for 1 %)."
-    )
-    expect(deprecationWarning({ ...baseOptions, underpaymentTolerance: 0.07 })).toContain("lets 7 % of")
+  it("words the deprecation warning in Medusa's form", () => {
+    const text = "The `underpaymentTolerance` option is deprecated. Please use `paymentTolerance` instead."
+
+    expect(deprecationWarning({ ...baseOptions, underpaymentTolerance: 0.01 })).toBe(text)
+    expect(deprecationWarning({ ...baseOptions, paymentTolerance: 1, underpaymentTolerance: 0.01 })).toBe(text)
     expect(deprecationWarning(baseOptions)).toBeUndefined()
     expect(deprecationWarning({ ...baseOptions, paymentTolerance: 1 })).toBeUndefined()
   })
@@ -74,7 +75,7 @@ describe("M1: paymentTolerance, in percent", () => {
 
     expect(first.container.logger.warn).toHaveBeenCalledTimes(1)
     expect(first.container.logger.warn).toHaveBeenCalledWith(
-      expect.stringContaining("underpaymentTolerance is deprecated and will be removed in 2.0.0")
+      "The `underpaymentTolerance` option is deprecated. Please use `paymentTolerance` instead."
     )
 
     const second = buildProvider({ paymentTolerance: 1 })
@@ -84,23 +85,23 @@ describe("M1: paymentTolerance, in percent", () => {
   })
 })
 
-describe("M2: every overpayment is flagged", () => {
-  it("defaults the overpayment tolerance to 0", () => {
-    expect(settingsFor(baseOptions).overpaymentTolerance).toBe(0)
-    expect(isOver(settledRow({ paid_satoshis: 100_001 }), settingsFor(baseOptions))).toBe(true)
-    expect(isOver(settledRow({ paid_satoshis: 100_000 }), settingsFor(baseOptions))).toBe(false)
+describe("M2: overpayment tolerance", () => {
+  it("defaults the overpayment tolerance to 0.05", () => {
+    expect(settingsFor(baseOptions).overpaymentTolerance).toBe(0.05)
+    expect(isOver(settledRow({ paid_satoshis: 104_000 }), settingsFor(baseOptions))).toBe(false)
+    expect(isOver(settledRow({ paid_satoshis: 106_000 }), settingsFor(baseOptions))).toBe(true)
   })
 
-  it("still lets a merchant set a tolerance", () => {
-    const settings = settingsFor({ ...baseOptions, overpaymentTolerance: 0.05 })
+  it("still lets a merchant flag every excess with 0", () => {
+    const settings = settingsFor({ ...baseOptions, overpaymentTolerance: 0 })
 
-    expect(isOver(settledRow({ paid_satoshis: 104_000 }), settings)).toBe(false)
-    expect(isOver(settledRow({ paid_satoshis: 106_000 }), settings)).toBe(true)
+    expect(isOver(settledRow({ paid_satoshis: 100_001 }), settings)).toBe(true)
+    expect(isOver(settledRow({ paid_satoshis: 100_000 }), settings)).toBe(false)
   })
 })
 
-/** A checker whose services answer as the test says, with an app that has an event bus and a feed. */
-function setup(options: { notification?: "ok" | "missing" | "no-provider"; app?: boolean } = {}) {
+/** A checker whose services answer as the test says, with an app that has an event bus and a notification module. */
+function setup(options: { app?: boolean; overpaymentTolerance?: number } = {}) {
   const store = new MemoryStore()
   const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn() }
   const clock = { now: NOW }
@@ -124,20 +125,14 @@ function setup(options: { notification?: "ok" | "missing" | "no-provider"; app?:
     }),
   }
   const bus = { emit: jest.fn(async () => undefined) }
-  const notifications = {
-    createNotifications: jest.fn(async () => {
-      if (options.notification === "no-provider") {
-        throw new Error("Could not find a notification provider for channel: feed")
-      }
-    }),
-  }
+  const notifications = { createNotifications: jest.fn(async () => undefined) }
   const app = {
     resolve: (key: string) => {
       if (key === "event_bus") {
         return bus
       }
 
-      if (key === "notification" && options.notification !== "missing") {
+      if (key === "notification") {
         return notifications
       }
 
@@ -151,8 +146,7 @@ function setup(options: { notification?: "ok" | "missing" | "no-provider"; app?:
       xpubId: account.id,
       store,
       reader: reader as any,
-      rates: { getRate: jest.fn() } as any,
-      settings: settingsFor(baseOptions),
+      settings: settingsFor({ ...baseOptions, overpaymentTolerance: options.overpaymentTolerance }),
       logger,
       emit: async (_provider, address) => {
         emitted.push(address)
@@ -225,7 +219,7 @@ describe("M3: watch a captured payment to 6 confirmations", () => {
 
     expect(reader.confirmTransactions).toHaveBeenCalledTimes(1)
     expect((await store.getAddress(A0))!.watch_done_at).toBe(NOW)
-    expect((reader.confirmTransactions as jest.Mock).mock.calls[0][1]).toEqual({ withoutElectrum: true })
+    expect((reader.confirmTransactions as jest.Mock).mock.calls[0][1]).toBeUndefined()
   })
 
   it("does not watch a row that is not settled, and never changes Medusa's status", async () => {
@@ -324,8 +318,8 @@ describe("M3: watch a captured payment to 6 confirmations", () => {
     expect(emitted).toEqual([A0])
     expect(flagged.observed_seq).toBe(0)
     expect(flagged.observed_at).toBeNull()
-    expect(logger.error).toHaveBeenCalledWith(
-      "Payment invalid: transaction tx1 is no longer on the chain. Verify it before fulfilling, or ask the customer to pay again."
+    expect(logger.warn).toHaveBeenCalledWith(
+      "Money that paid this order left the chain (BSV payment session payses_1): do not ship it until the order page shows it paid again."
     )
     expect(bus.emit).toHaveBeenCalledWith({
       name: ALERT_EVENT,
@@ -344,7 +338,7 @@ describe("M3: watch a captured payment to 6 confirmations", () => {
     clock.now += WATCH_EVERY_MS
     await checker().run()
     expect(bus.emit).toHaveBeenCalledTimes(1)
-    expect(logger.error).toHaveBeenCalledTimes(1)
+    expect(logger.warn).toHaveBeenCalledTimes(1)
   })
 
   it("does not call a transaction gone when only one service answered not found", async () => {
@@ -386,7 +380,7 @@ describe("M3: watch a captured payment to 6 confirmations", () => {
     expect(cleared.missing_reads).toBe(0)
     expect(cleared.observed_seq).toBe(0)
     expect(emitted).toEqual([A0, A0])
-    expect(logger.info).toHaveBeenCalledWith(expect.stringContaining("is on the chain again"))
+    expect(logger.info).toHaveBeenCalledWith("BSV payment session payses_1 is paid in full again.")
 
     chain.facts.delete("tx1")
 
@@ -407,17 +401,17 @@ describe("M3: watch a captured payment to 6 confirmations", () => {
     const { data } = await (provider as any).sessionData_("payses_1")
 
     expect(data.invalid).toBe(true)
-    expect(data.payments[0].invalid).toBe(true)
+    expect(data.payments[0]).not.toHaveProperty("invalid")
   })
 })
 
 describe("M4: alerts", () => {
   const alert = {
-    kind: "overpaid" as const,
+    kind: "order_not_placed" as const,
     address: A0,
     satoshis: 5,
     txid: "tx1",
-    message: "BSV payment overpaid",
+    message: "BSV: payment session payses_1 is paid in the wallet, but Medusa would not complete its cart. It needs attention: the buyer paid.",
   }
 
   it("raises each alert once per payment and kind", async () => {
@@ -431,47 +425,45 @@ describe("M4: alerts", () => {
     expect(bus.emit).toHaveBeenCalledTimes(2)
   })
 
-  it("adds an admin notification on the feed channel", async () => {
-    const { store, logger, notifications, checker } = setup()
-    void checker
+  it("sends no admin feed notification", async () => {
+    const { store, logger, bus, notifications } = setup()
 
     await raiseAlert(
-      { provider: "bsv_bsv", store, logger, app: () => ({ resolve: (key: string) => (key === "notification" ? notifications : { emit: jest.fn() }) }) },
+      { provider: "bsv_bsv", store, logger, app: () => ({ resolve: (key: string) => (key === "notification" ? notifications : bus) }) },
       alert
     )
 
-    expect(notifications.createNotifications).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: "",
-        channel: "feed",
-        template: "admin-ui",
-        data: expect.objectContaining({ description: "BSV payment overpaid" }),
-      })
-    )
+    expect(notifications.createNotifications).not.toHaveBeenCalled()
+    expect(bus.emit).toHaveBeenCalledTimes(1)
   })
 
-  it("never throws when the notification module or its feed provider is missing", async () => {
-    for (const notification of ["missing", "no-provider"] as const) {
-      const { store, logger, bus } = setup({ notification })
-      const context = {
-        provider: "bsv_bsv",
-        store,
-        logger,
-        app: () => ({
-          resolve: (key: string) => {
-            if (key === "event_bus") {
-              return bus
-            }
+  it("logs a warning alert at the warn level", async () => {
+    const { store, logger, bus } = setup()
 
-            throw new Error("not there")
-          },
-        }),
-      }
+    await raiseAlert(
+      { provider: "bsv_bsv", store, logger, app: () => ({ resolve: () => bus }) },
+      { ...alert, kind: "invalid", message: "left the chain", level: "warn" }
+    )
 
-      await expect(raiseAlert(context, alert)).resolves.toBe(true)
-      expect(bus.emit).toHaveBeenCalledTimes(1)
-      expect(logger.error).toHaveBeenCalledWith("BSV payment overpaid")
+    expect(logger.warn).toHaveBeenCalledWith("left the chain")
+    expect(logger.error).not.toHaveBeenCalled()
+  })
+
+  it("never throws when the event bus is missing", async () => {
+    const { store, logger } = setup()
+    const context = {
+      provider: "bsv_bsv",
+      store,
+      logger,
+      app: () => ({
+        resolve: () => {
+          throw new Error("not there")
+        },
+      }),
     }
+
+    await expect(raiseAlert(context, alert)).resolves.toBe(true)
+    expect(logger.error).toHaveBeenCalledWith(alert.message)
   })
 
   it("does not claim an alert it cannot deliver, so it goes out in full later", async () => {
@@ -490,8 +482,8 @@ describe("M4: alerts", () => {
     expect(bus.emit).toHaveBeenCalledTimes(1)
   })
 
-  it("alerts on an overpayment when the checker settles the row", async () => {
-    const { store, logger, bus, chain, checker, fact, reader } = setup()
+  it("logs a warning, and raises no alert, for an overpayment when the checker settles the row", async () => {
+    const { store, logger, bus, chain, checker, fact, reader } = setup({ overpaymentTolerance: 0 })
 
     await seed(store, row({ status: "in_progress", price_locked_until: NOW - 600_000 }))
     reader.readAddresses.mockResolvedValue(
@@ -524,11 +516,10 @@ describe("M4: alerts", () => {
     await checker().run()
 
     expect((await store.getAddress(A0))!.status).toBe("settled")
-    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining("overpaid: received"))
-    expect(bus.emit).toHaveBeenCalledWith({
-      name: ALERT_EVENT,
-      data: expect.objectContaining({ kind: "overpaid", address: A0, satoshis: 100_001, txid: "tx1" }),
-    })
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringMatching(/^BSV payment on \w+ overpaid: received [\d.]+ USD for [\d.]+ USD\. Refund the difference from your wallet\.$/)
+    )
+    expect(bus.emit).not.toHaveBeenCalled()
   })
 
   it("alerts once when a payment session with money is deleted, and not when Medusa only cancels it", async () => {
@@ -539,7 +530,7 @@ describe("M4: alerts", () => {
     await provider.cancelPayment({ data: { session_id: "payses_1" } } as any)
 
     const removed = () =>
-      container.logger.error.mock.calls.filter((call: string[]) => /session that was removed/.test(call[0]))
+      container.logger.error.mock.calls.filter((call: string[]) => /Medusa checkout session for this payment no longer exists \(BSV payment session payses_1\)\. Funds were received for it, but no Medusa order is confirmed\. Review the payment before you contact the customer\./.test(call[0]))
 
     expect(removed()).toHaveLength(0)
 
@@ -551,11 +542,8 @@ describe("M4: alerts", () => {
     expect((await store.getAddress(A0))!.canceled_at).toBeNull()
   })
 
-  it("warns at start when watchDays is shorter than an hour", () => {
-    const short = buildProvider({ watchDays: 0.02 })
-    const fine = buildProvider({ watchDays: 7 })
-
-    expect(short.container.logger.warn).toHaveBeenCalledWith(expect.stringContaining("watchDays is shorter than 1 hour"))
-    expect(fine.container.logger.warn).not.toHaveBeenCalled()
+  it("says nothing at start about a short watchDays", () => {
+    expect(buildProvider({ watchDays: 0.02 }).container.logger.warn).not.toHaveBeenCalled()
+    expect(buildProvider({ watchDays: 7 }).container.logger.warn).not.toHaveBeenCalled()
   })
 })

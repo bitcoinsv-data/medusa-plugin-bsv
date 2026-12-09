@@ -1,4 +1,5 @@
 import { bsvDecimalToSatoshis } from "../amounts"
+import type { BsvNetwork } from "../xpub"
 import { send } from "./http"
 import {
   AddressObservation,
@@ -99,7 +100,7 @@ function historyVerdict(entry: HistoryEntry, unreliable: boolean): boolean | und
  * Client for the WhatsOnChain API and for BananaBlocks' WhatsOnChain
  * compatible API, which serves the same routes and shapes. For BananaBlocks
  * the base URL is the API root; the compatible routes live under `/bsv/main`
- * and its own routes (tip, prices) under the root.
+ * (`/bsv/test` on the test network) and its own routes (tip, prices) under the root.
  */
 export class WocClient implements ChainService {
   readonly maxBatch = BULK
@@ -109,7 +110,8 @@ export class WocClient implements ChainService {
   constructor(
     private readonly kind: Kind,
     private readonly options: ClientOptions,
-    private readonly txCache: Map<string, Vout[]>
+    private readonly txCache: Map<string, Vout[]>,
+    private readonly network: BsvNetwork = "main"
   ) {
     this.name = kind
   }
@@ -121,7 +123,7 @@ export class WocClient implements ChainService {
 
   private get compatBase(): string {
     return this.kind === "bananablocks"
-      ? `${this.options.baseUrl}/bsv/main`
+      ? `${this.options.baseUrl}/bsv/${this.network}`
       : this.options.baseUrl
   }
 

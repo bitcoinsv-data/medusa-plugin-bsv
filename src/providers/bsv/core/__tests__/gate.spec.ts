@@ -61,7 +61,6 @@ describe("captureVerdict", () => {
     const result = verdict([answer("whatsonchain")])
 
     expect(result.ok).toBe(false)
-    expect(result).toEqual(expect.objectContaining({ waiting: true }))
     expect(result.heights.size).toBe(0)
   })
 
@@ -74,7 +73,6 @@ describe("captureVerdict", () => {
     const result = verdict([answer("whatsonchain"), answer("whatsonchain")])
 
     expect(result.ok).toBe(false)
-    expect(result).toEqual(expect.objectContaining({ waiting: true }))
   })
 
   it("does not pass when the operators give different heights", () => {
@@ -83,7 +81,7 @@ describe("captureVerdict", () => {
       answer("bananablocks", { height: 499, blockHash: "hash499" }),
     ])
 
-    expect(result).toEqual(expect.objectContaining({ ok: false, waiting: false }))
+    expect(result.ok).toBe(false)
     expect(result.heights.size).toBe(0)
   })
 
@@ -200,27 +198,7 @@ describe("captureVerdict", () => {
         expect(result.ok).toBe(false)
         expect(result.passed).toEqual(new Set(["tx1:0"]))
         expect(result.unlisted).toEqual(new Set(["tx2:1"]))
-        expect(result).toEqual(expect.objectContaining({ waiting: true, gone: false }))
       }
-    })
-
-    it("says the services no longer list it when a service answered without it", () => {
-      const result = captureVerdict(
-        [second],
-        new Map([["tx2", [tx2("electrumr")]]]),
-        SCRIPT,
-        settings,
-        new Map([["tx2", 3]])
-      )
-
-      expect(result).toEqual(
-        expect.objectContaining({
-          ok: false,
-          waiting: true,
-          gone: true,
-          reason: "the data services no longer list transaction tx2 (1 still does, two are needed)",
-        })
-      )
     })
 
     it("a single answer with another amount, script or number is a disagreement, not unlisted", () => {
@@ -237,7 +215,7 @@ describe("captureVerdict", () => {
         )
 
         expect(result.unlisted.size).toBe(0)
-        expect(result).toEqual(expect.objectContaining({ ok: false, waiting: false }))
+        expect(result.ok).toBe(false)
       }
     })
 
@@ -252,9 +230,49 @@ describe("captureVerdict", () => {
         settings
       )
 
-      expect(result).toEqual(expect.objectContaining({ ok: false, waiting: false }))
+      expect(result.ok).toBe(false)
       expect(result.unlisted).toEqual(new Set(["tx2:1"]))
       expect(result.passed.size).toBe(0)
+    })
+  })
+
+  describe("with 0 confirmations", () => {
+    const mempool = (operator: OperatorFact["operator"]) =>
+      answer(operator, { height: null, blockHash: undefined, confirmations: undefined })
+
+    it("passes when two operators list the payment with our script and amount, in no block", () => {
+      const result = verdict([mempool("whatsonchain"), mempool("bananablocks")], [output], { confirmations: 0 })
+
+      expect(result.ok).toBe(true)
+      expect([...result.passed]).toEqual(["tx1:0"])
+    })
+
+    it("passes when one operator has it in a block and the other in the mempool", () => {
+      expect(verdict([answer("whatsonchain"), mempool("bananablocks")], [output], { confirmations: 0 }).ok).toBe(true)
+    })
+
+    it("does not pass on one operator", () => {
+      expect(verdict([mempool("whatsonchain")], [output], { confirmations: 0 }).ok).toBe(false)
+    })
+
+    it("does not pass when the operators name two different blocks", () => {
+      const result = verdict(
+        [answer("whatsonchain"), answer("bananablocks", { height: 499, blockHash: "hash499" })],
+        [output],
+        { confirmations: 0 }
+      )
+
+      expect(result.ok).toBe(false)
+    })
+
+    it("does not pass when an operator lists another amount", () => {
+      const result = verdict(
+        [mempool("whatsonchain"), answer("bananablocks", { vouts: [{ n: 0, satoshis: 99_999, script: SCRIPT }] })],
+        [output],
+        { confirmations: 0 }
+      )
+
+      expect(result.ok).toBe(false)
     })
   })
 

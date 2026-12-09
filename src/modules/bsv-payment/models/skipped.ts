@@ -2,7 +2,7 @@ import { model } from "@medusajs/framework/utils"
 
 /**
  * Addresses skipped at issuance because their transaction history shows them
- * used. The address is the primary key. The gap check counts them as used.
+ * used. The address is the primary key. Nothing is written to this table now; it stays so no migration is needed.
  */
 const BsvPaymentSkipped = model
   .define("bsv_payment_skipped", {

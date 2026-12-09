@@ -1,4 +1,5 @@
 import { BsvStore } from "../../../../modules/bsv-payment/store"
+import type { BsvNetwork } from "../xpub"
 import {
   ChainProviderConfig,
   ChainProviderName,
@@ -25,6 +26,13 @@ export const DEFAULT_BASE_URLS: Record<RestChainProviderName, string> = {
   bitails: "https://api.bitails.io",
 }
 
+/** The services' endpoints for the BSV test network. */
+export const TEST_BASE_URLS: Record<RestChainProviderName, string> = {
+  whatsonchain: "https://api.whatsonchain.com/v1/bsv/test",
+  bananablocks: "https://test.bananablocks.com/api/v1",
+  bitails: "https://test-api.bitails.io",
+}
+
 export const DEFAULT_CHAIN_PROVIDERS: RestChainProviderName[] = [
   "whatsonchain",
   "bananablocks",
@@ -40,13 +48,17 @@ const MAX_WAIT_SECONDS = 10
 interface Logger {
   warn(message: string): void
   info?(message: string): void
+  debug?(message: string): void
 }
 
 export interface ReaderOptions {
   providers?: (RestChainProviderName | ChainProviderConfig)[]
+  /** The network the key belongs to; the services' test endpoints are read on `test`. */
+  network?: BsvNetwork
   /**
-   * The ElectrumR live line. Off unless given: it is read first by the capture
-   * check, and is never part of the sweep order.
+   * The ElectrumR live line. Off unless given: an address it announced is read
+   * there first. Capture never reads it, and it is never part of the sweep
+   * order.
    */
   electrum?: false | { servers: string[] }
   /** Replaces parts of the ElectrumR link, for tests. */
@@ -141,7 +153,7 @@ export function normalizeProviders(
  */
 export class ChainReader {
   private readonly entries: Entry[]
-  /** ElectrumR: a gate operator, kept out of the sweep order. */
+  /** ElectrumR: reads the addresses it announced, kept out of the sweep order. */
   private readonly electrum?: Entry
   private readonly store: BsvStore
   private readonly now: () => number
@@ -158,11 +170,13 @@ export class ChainReader {
 
     const deps: GuardDeps = { store: options.store, now: this.now, sleep: this.sleep }
     const txCache = new Map<string, Vout[]>()
+    const network = options.network ?? "main"
+    const defaults = network === "test" ? TEST_BASE_URLS : DEFAULT_BASE_URLS
 
     this.entries = normalizeProviders(options.providers).map((config) => {
       const guard = new ServiceGuard(config.name, config.limits, deps)
       const clientOptions = {
-        baseUrl: (config.baseUrl ?? DEFAULT_BASE_URLS[config.name]).replace(/\/+$/, ""),
+        baseUrl: (config.baseUrl ?? defaults[config.name]).replace(/\/+$/, ""),
         apiKey: config.apiKey,
         fetch: fetchImpl,
         hooks: guard.hooks(),
@@ -171,11 +185,11 @@ export class ChainReader {
       const service =
         config.name === "bitails"
           ? new BitailsClient(clientOptions)
-          : new WocClient(config.name, clientOptions, txCache)
+          : new WocClient(config.name, clientOptions, txCache, network)
 
       const endpoint =
         config.name === "bananablocks"
-          ? `${clientOptions.baseUrl}/bsv/main`
+          ? `${clientOptions.baseUrl}/bsv/${network}`
           : clientOptions.baseUrl
 
       return { service, guard, skipped: false, keyWarned: false, endpoint }
@@ -209,14 +223,9 @@ export class ChainReader {
 
   /** Forgets the services skipped for the previous run. */
   beginRun(): void {
-    for (const entry of this.gateEntries) {
+    for (const entry of this.electrum ? [this.electrum, ...this.entries] : this.entries) {
       entry.skipped = false
     }
-  }
-
-  /** Where a payment is read for the capture check: ElectrumR first, then the services in order. */
-  private get gateEntries(): Entry[] {
-    return this.electrum ? [this.electrum, ...this.entries] : this.entries
   }
 
   /** Names of the services, in the order they are tried. */
@@ -239,7 +248,8 @@ export class ChainReader {
     const partial = new Set<string>()
     // A payment that was just announced by ElectrumR is read there first: it
     // is the server that saw it. The sweep never asks it.
-    const order = options.electrumFirst && this.electrum ? this.gateEntries : this.entries
+    const order =
+      options.electrumFirst && this.electrum ? [this.electrum, ...this.entries] : this.entries
 
     for (const entry of order) {
       if (!pending.length) {
@@ -320,10 +330,7 @@ export class ChainReader {
    * service's own, so two answers are two opinions. A transaction fewer than
    * two operators answered for comes back with fewer than two entries.
    */
-  async confirmTransactions(
-    txids: string[],
-    options: { withoutElectrum?: boolean } = {}
-  ): Promise<Confirmations> {
+  async confirmTransactions(txids: string[]): Promise<Confirmations> {
     const result: Confirmations = new Map<string, OperatorFact[]>(
       [...new Set(txids)].map((txid) => [txid, []])
     )
@@ -338,9 +345,8 @@ export class ChainReader {
     // Two entries that point at one endpoint are one operator, not two.
     const answered = new Map<string, Set<string>>()
 
-    // The follow-up reads of settled payments leave ElectrumR's allowance to
-    // the live line and the capture gate.
-    for (const entry of options.withoutElectrum ? this.entries : this.gateEntries) {
+    // Capture reads the data services in `chainProviders` only.
+    for (const entry of this.entries) {
       const lacking = [...result]
         .filter(([, answers]) => answers.length < GATE_OPERATORS)
         .map(([txid]) => txid)
@@ -423,22 +429,14 @@ export class ChainReader {
    * allows it. An address one service cannot answer for, or answers in a way
    * that is not understood, goes to the next one; an address no service can
    * answer for is missing from the result. Only addresses up to the first one
-   * with no history are needed, so the reading stops there. `notFrom` leaves
-   * out services (and others on the same endpoint), for a second opinion.
+   * with no history are needed, so the reading stops there.
    */
-  async addressHistory(
-    addresses: string[],
-    options: { notFrom?: ChainProviderName[] } = {}
-  ): Promise<Map<string, HistoryAnswer>> {
+  async addressHistory(addresses: string[]): Promise<Map<string, HistoryAnswer>> {
     // No job calls beginRun on the reader that checks addresses for reuse, so
     // every check starts with the services that are not cooling down.
     this.beginRun()
 
     const result = new Map<string, HistoryAnswer>()
-    const left = new Set(options.notFrom ?? [])
-    const leftEndpoints = new Set(
-      this.entries.filter((entry) => left.has(entry.service.name)).map((entry) => entry.endpoint)
-    )
 
     for (const entry of this.entries) {
       if (!stillNeeded(addresses, result).length) {
@@ -447,8 +445,6 @@ export class ChainReader {
 
       if (
         !entry.service.history ||
-        left.has(entry.service.name) ||
-        leftEndpoints.has(entry.endpoint) ||
         entry.skipped ||
         !(await entry.guard.hasRoom())
       ) {
@@ -509,9 +505,12 @@ export class ChainReader {
 
   private async handle(entry: Entry, error: unknown): Promise<"retry" | "next"> {
     const name = entry.service.name
+    // The live link says what matters itself; a read that skipped it is a debug line.
+    const warn = (message: string) =>
+      name === "electrumr" ? this.logger?.debug?.(message) : this.logger?.warn(message)
 
     if (!(error instanceof ChainError)) {
-      this.logger?.warn(`${name}: ${(error as Error).message}`)
+      warn(`${name}: ${(error as Error).message}`)
       // A service that hangs would otherwise cost a full timeout for every batch.
       entry.skipped = true
 
@@ -530,14 +529,14 @@ export class ChainReader {
       // One reader serves a provider for the whole process.
       if (entry.noticedAt === undefined || now - entry.noticedAt >= NOTICE_MS) {
         entry.noticedAt = now
-        this.logger?.info?.(`${error.message}.`)
+        this.logger?.debug?.(`${error.message}.`)
       }
 
       return "next"
     }
 
     if (error.kind !== "http") {
-      this.logger?.warn(`${name}: ${error.message}`)
+      warn(`${name}: ${error.message}`)
 
       if (error.kind === "network") {
         entry.skipped = true

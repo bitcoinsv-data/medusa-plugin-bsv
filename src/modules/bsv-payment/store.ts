@@ -78,14 +78,6 @@ export interface OutputRow {
   kind: OutputKind
 }
 
-/** An address skipped at issuance because its transaction history shows it used. */
-export interface SkippedRow {
-  id: string
-  xpub_id: string
-  derivation_index: number
-  reported_by: string
-}
-
 export interface WindowRow {
   id: string
   used: number
@@ -160,21 +152,6 @@ export interface BsvStore {
    * epoch). Rows that are settled are left alone. It writes nothing else.
    */
   nudge(addresses: string[]): Promise<void>
-  /** Records skipped addresses as used. An address already recorded is left alone. */
-  recordSkipped(rows: SkippedRow[]): Promise<void>
-  /**
-   * The highest index below `index` known to be used: an address that received
-   * an output of any kind, or one skipped because its history shows it used
-   * and not handed out after all. Null when there is none.
-   */
-  lastUsedBelow(xpubId: string, index: number): Promise<number | null>
-  /**
-   * Claims the gap warning for the run of unused addresses that starts at
-   * `from`: true for the one caller that records it, false when it was already
-   * given for that run. One window row per run, `gap:<xpubId>:<from>`, with no
-   * expiry.
-   */
-  claimGapWarning(xpubId: string, from: number): Promise<boolean>
 
   /**
    * Claims a merchant alert: true for the one caller that records it, false
@@ -637,51 +614,6 @@ export class PgStore implements BsvStore {
        WHERE id IN (${placeholders(addresses.length)}) AND settled_at IS NULL AND deleted_at IS NULL`,
       addresses
     )
-  }
-
-  async recordSkipped(rows: SkippedRow[]): Promise<void> {
-    if (!rows.length) {
-      return
-    }
-
-    await this.rows(
-      `INSERT INTO bsv_payment_skipped (id, xpub_id, derivation_index, reported_by)
-       VALUES ${rows.map(() => "(?, ?, ?, ?)").join(", ")}
-       ON CONFLICT (id) DO NOTHING`,
-      rows.flatMap((row) => [row.id, row.xpub_id, row.derivation_index, row.reported_by])
-    )
-  }
-
-  async lastUsedBelow(xpubId: string, index: number): Promise<number | null> {
-    const rows = await this.rows(
-      `SELECT max(i) AS top FROM (
-         SELECT a.derivation_index AS i
-         FROM bsv_payment_output o
-         JOIN bsv_payment_address a ON a.id = o.address
-         WHERE a.xpub_id = ? AND a.derivation_index < ? AND a.deleted_at IS NULL
-         UNION ALL
-         SELECT s.derivation_index
-         FROM bsv_payment_skipped s
-         WHERE s.xpub_id = ? AND s.derivation_index < ? AND s.deleted_at IS NULL
-           AND NOT EXISTS (SELECT 1 FROM bsv_payment_address a WHERE a.id = s.id)
-       ) used`,
-      [xpubId, index, xpubId, index]
-    )
-    const top = rows[0]?.top
-
-    return top === null || top === undefined ? null : Number(top)
-  }
-
-  async claimGapWarning(xpubId: string, from: number): Promise<boolean> {
-    // One statement: only the caller that inserts the row gets it back.
-    const rows = await this.rows(
-      `INSERT INTO bsv_payment_window (id, used, until, value) VALUES (?, 0, NULL, NULL)
-       ON CONFLICT (id) DO NOTHING
-       RETURNING id`,
-      [`gap:${xpubId}:${from}`]
-    )
-
-    return rows.length === 1
   }
 
   async claimAlert(key: string): Promise<boolean> {

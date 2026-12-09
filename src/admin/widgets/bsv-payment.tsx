@@ -18,8 +18,6 @@ type BsvPayment = {
   paid_satoshis: number
   paid_fiat: number
   payment_status: number
-  outputs?: OutputRef[]
-  invalid?: boolean
 }
 
 type BsvData = {
@@ -29,24 +27,21 @@ type BsvData = {
   overpaid?: boolean
   underpaid?: boolean
   invalid?: boolean
-  payments?: BsvPayment[]
-  late_outputs?: OutputRef[]
-  rejected_outputs?: OutputRef[]
-  required_confirmations?: number
+  payments: BsvPayment[]
+  late_outputs: OutputRef[]
 }
 
-const NEW = 0
 const IN_PROGRESS = 1
 const SETTLED = 2
 
 const bsv = (satoshis: number) => (satoshis / 1e8).toFixed(8)
 
 /**
- * Shows what the customer actually sent. Reads the payment sessions rather
- * than the order's payments: Medusa only creates a payment once the session is
- * authorized, so an order placed on an unconfirmed or short payment would
- * otherwise show nothing, and an overpayment would be invisible since the
- * payment records the order total.
+ * Shows what the customer actually sent. Reads the payment sessions of the
+ * order through the plugin's admin route rather than the order's payments:
+ * Medusa only creates a payment once the session is authorized, so an order
+ * placed on an unconfirmed or short payment would otherwise show nothing, and
+ * an overpayment would be invisible since the payment records the order total.
  */
 const BsvPaymentWidget = ({ data: order }: DetailWidgetProps<AdminOrder>) => {
   const [sessions, setSessions] = useState<BsvData[]>([])
@@ -56,36 +51,19 @@ const BsvPaymentWidget = ({ data: order }: DetailWidgetProps<AdminOrder>) => {
 
     // The dashboard signs admins in with a session cookie; the backend is on
     // the same origin unless the admin is built with VITE_BACKEND_URL.
-    fetch(
-      `${import.meta.env.VITE_BACKEND_URL ?? ""}/admin/orders/${order.id}?fields=id,*payment_collections.payment_sessions`,
-      { credentials: "include" }
-    )
+    fetch(`${import.meta.env.VITE_BACKEND_URL ?? ""}/admin/bsv/orders/${order.id}`, {
+      credentials: "include",
+    })
       .then((res) => {
         if (!res.ok) {
           throw new Error(`${res.status}`)
         }
-        return res.json() as Promise<{ order: AdminOrder }>
+        return res.json() as Promise<{ sessions: BsvData[] }>
       })
-      .then(({ order: withSessions }) => {
-        if (!active) {
-          return
+      .then(({ sessions: found }) => {
+        if (active) {
+          setSessions(found)
         }
-
-        setSessions(
-          (withSessions.payment_collections ?? [])
-            .flatMap((collection) => collection.payment_sessions ?? [])
-            .filter((session) => session.provider_id.startsWith("pp_bsv_"))
-            .map((session) => session.data as unknown as BsvData)
-            // Sessions the customer never paid into, e.g. an abandoned retry.
-            .filter((data) =>
-              data?.payments?.some(
-                (payment) =>
-                  payment.payment_status !== NEW ||
-                  (data.late_outputs?.length ?? 0) > 0 ||
-                  (data.rejected_outputs?.length ?? 0) > 0
-              )
-            )
-        )
       })
       .catch(() => {})
 
@@ -127,7 +105,7 @@ const BsvPaymentWidget = ({ data: order }: DetailWidgetProps<AdminOrder>) => {
               )}
               {data.invalid && (
                 <Badge color="red" size="2xsmall">
-                  Invalid
+                  Review required
                 </Badge>
               )}
               {data.overpaid && (
@@ -140,23 +118,23 @@ const BsvPaymentWidget = ({ data: order }: DetailWidgetProps<AdminOrder>) => {
                   Underpaid
                 </Badge>
               )}
+              {data.late_outputs.length > 0 && (
+                <Badge color="orange" size="2xsmall">
+                  Paid late
+                </Badge>
+              )}
             </div>
             {confirming && (
               <Text size="small" className="text-ui-fg-subtle">
                 A payment was sent and is waiting for confirmations on the BSV
-                network. The order is marked as paid once it has{" "}
-                {data.required_confirmations ?? 2} confirmations and two data
-                services agree on it; nothing needs to be done. If it stays here
-                long after that, check the server log.
+                network. The order is marked as paid once it confirms; nothing
+                needs to be done.
               </Text>
             )}
             {data.invalid && (
               <Text size="small" className="text-ui-fg-subtle">
-                A transaction of this payment is no longer on the chain: two
-                data services do not have it. Verify the payment independently
-                before you fulfill the order or refund it. The order and
-                payment status were not changed. If the transaction comes back,
-                this mark is cleared.
+                Money that paid this order left the chain: do not ship it until
+                this page shows it paid again.
               </Text>
             )}
             {data.underpaid && !confirming && (
@@ -186,28 +164,21 @@ const BsvPaymentWidget = ({ data: order }: DetailWidgetProps<AdminOrder>) => {
                 </Text>
               </div>
             ))}
-            {(data.late_outputs ?? []).map((output) => (
+            {data.late_outputs.map((output) => (
               <Text
                 key={`late-${output.txid}:${output.vout}`}
                 size="xsmall"
                 className="text-ui-fg-subtle break-all"
               >
-                Late payment of {bsv(output.satoshis)} BSV ({output.txid}:
-                {output.vout}). It arrived after the address was settled or
-                canceled, or was on chain before the address was handed out,
-                so it was not counted. Reconcile it by hand.
+                {bsv(output.satoshis)} BSV · txid {output.txid}
               </Text>
             ))}
-            {(data.rejected_outputs ?? []).map((output) => (
-              <Text
-                key={`rejected-${output.txid}:${output.vout}`}
-                size="xsmall"
-                className="text-ui-fg-subtle break-all"
-              >
-                Output {output.txid}:{output.vout} ({bsv(output.satoshis)} BSV)
-                belongs to another order, so it was not counted here.
+            {data.late_outputs.length > 0 && (
+              <Text size="small" className="text-ui-fg-subtle">
+                Review any late or partial payment before deciding whether to
+                fulfill or refund.
               </Text>
-            ))}
+            )}
           </div>
         )
       })}

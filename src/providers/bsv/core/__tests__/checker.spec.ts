@@ -3,6 +3,7 @@ import { OperatorFact } from "../../utils/chain/reader"
 import { ObservedOutput } from "../../utils/chain/types"
 import { scriptForAddress } from "../../utils"
 import { PaymentChecker, IDLE_CHECK_MS } from "../checker"
+import { clearPlaceFailure, recordPlaceFailure } from "../runtime"
 import { settingsFor } from "../settings"
 import { account, addressAt, row as baseRow, seed, settledRow as baseSettled, truthfulOperators } from "./helpers"
 
@@ -29,7 +30,7 @@ const output = (txid: string, vout: number, satoshis: number, height: number | n
 
 function setup(
   observed: Record<string, ObservedOutput[]>,
-  options: { confirmations?: 1 | 2; rate?: number | null; tip?: number | null } = {}
+  options: { confirmations?: 0 | 1 | 2; rate?: number | null; tip?: number | null } = {}
 ) {
   const store = new MemoryStore()
   const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn() }
@@ -71,7 +72,6 @@ function setup(
       xpubId: account.id,
       store,
       reader: reader as any,
-      rates: rates as any,
       settings: settingsFor({ xpub: "x", confirmations: options.confirmations }),
       logger,
       emit: async (_provider, address) => {
@@ -165,11 +165,35 @@ describe("PaymentChecker", () => {
     expect((await store.listByKey("payses_1"))[0].status).toBe("settled")
   })
 
-  describe("capture gate", () => {
-    beforeEach(() => {
-      ;(PaymentChecker as any).waitLogged.clear()
+  describe("with 0 confirmations", () => {
+    it("captures a payment as soon as two services list it, before it is in a block", async () => {
+      const { store, checker, reader } = setup({ [A0()]: [output("tx1", 0, 100_000, null)] }, { confirmations: 0 })
+
+      await seed(store, row({ price_locked_until: NOW + 300_000 }))
+      await checker().run()
+      const [updated] = await store.listByKey("payses_1")
+
+      expect(reader.confirmTransactions).toHaveBeenCalledWith(["tx1"])
+      expect(updated.status).toBe("settled")
+      expect(updated.paid_satoshis).toBe(100_000)
+      expect(updated.confirmations).toBe(0)
     })
 
+    it("still waits when only one service lists the payment", async () => {
+      const { store, checker, reader, logger } = setup({ [A0()]: [output("tx1", 0, 100_000, null)] }, { confirmations: 0 })
+
+      reader.confirmTransactions.mockImplementation(async (txids: string[]) =>
+        new Map(txids.map((txid) => [txid, []]))
+      )
+      await seed(store, row({ price_locked_until: NOW + 300_000 }))
+      await checker().run()
+
+      expect((await store.listByKey("payses_1"))[0].status).toBe("in_progress")
+      expect(logger.warn).not.toHaveBeenCalled()
+    })
+  })
+
+  describe("capture gate", () => {
     const answer = (
       operator: "whatsonchain" | "bananablocks" | "bitails",
       txid: string,
@@ -206,7 +230,7 @@ describe("PaymentChecker", () => {
       expect(reader.confirmTransactions).not.toHaveBeenCalled()
     })
 
-    it("leaves the row in progress when only one operator answered, and says so once an hour", async () => {
+    it("leaves the row in progress when only one operator answered, with no waiting line in the log", async () => {
       const { store, checker, reader, logger, clock } = setup(paid())
 
       reader.confirmTransactions.mockImplementation(async () => new Map([["tx1", [answer("whatsonchain", "tx1")]]]))
@@ -218,22 +242,21 @@ describe("PaymentChecker", () => {
       expect(updated.status).toBe("in_progress")
       expect(updated.paid_satoshis).toBe(0)
       expect(updated.settled_at).toBeNull()
-      expect(logger.warn).toHaveBeenCalledWith(expect.stringMatching(/waiting for a second data service to confirm/))
 
       clock.now += 15_000
       await checker().run()
       clock.now += 15_000
       await checker().run()
-
-      expect(logger.warn.mock.calls.filter(([text]) => /second data service/.test(text))).toHaveLength(1)
       ;[updated] = await store.listByKey("payses_1")
       expect(updated.status).toBe("in_progress")
 
-      // An hour later the line is given again.
+      // An hour later there is still nothing in the log.
       clock.now += 3_600_000
       await checker().run()
 
-      expect(logger.warn.mock.calls.filter(([text]) => /second data service/.test(text))).toHaveLength(2)
+      expect(logger.warn).not.toHaveBeenCalled()
+      expect(logger.error).not.toHaveBeenCalled()
+      expect(logger.info).not.toHaveBeenCalled()
 
       // A second operator comes back: the row settles.
       reader.confirmTransactions.mockImplementation(
@@ -356,7 +379,7 @@ describe("PaymentChecker", () => {
               ? []
               : ([["txC", [listed("txC", c), { ...listed("txC", c), operator: "bananablocks" }]]] as [string, OperatorFact[]][])),
           ]),
-          { silent: new Map([["txB", 3]]) }
+          {}
         )
       const stale = (satoshis = 100_000): OperatorFact => ({ ...listed("txB", satoshis, 998), operator: "electrumr" })
 
@@ -368,7 +391,7 @@ describe("PaymentChecker", () => {
         reader.confirmTransactions.mockImplementation(async (txids: string[]) => {
           const all = confirmations([stale()], 100_000)
 
-          return Object.assign(new Map(txids.map((txid) => [txid, all.get(txid) ?? []])), { silent: all.silent })
+          return new Map(txids.map((txid) => [txid, all.get(txid) ?? []]))
         })
         await seed(store, row({ status: "in_progress" }))
         await checker().run()
@@ -385,11 +408,12 @@ describe("PaymentChecker", () => {
         expect(ledger.find((item) => item.txid === "txC")).toEqual(
           expect.objectContaining({ kind: "counted", block_height: 999 })
         )
-        expect(logger.error).toHaveBeenCalledWith(expect.stringContaining("(txB:0) on"))
-        expect(logger.error).toHaveBeenCalledWith(expect.stringContaining("recorded for manual reconciliation"))
+        // The unconfirmed output is not counted, and raises no alert of its own.
+        expect(logger.error).not.toHaveBeenCalled()
+        expect(logger.warn).not.toHaveBeenCalled()
       })
 
-      it("alone, it waits, keeps its height, and the log says the services no longer list it", async () => {
+      it("alone, it waits and keeps its height, with nothing in the log", async () => {
         const { store, checker, reader, logger } = setup({ [A0()]: [output("txB", 0, 100_000, 998)] })
 
         reader.confirmTransactions.mockImplementation(async () => confirmations([stale()], undefined))
@@ -400,10 +424,8 @@ describe("PaymentChecker", () => {
         expect((await store.listOutputs([A0()]))[0]).toEqual(
           expect.objectContaining({ kind: "counted", block_height: 998 })
         )
-        expect(logger.warn).toHaveBeenCalledWith(
-          `Payment on ${A0()} is waiting: the data services no longer list transaction txB (1 still does, two are needed).`
-        )
-        expect(logger.warn.mock.calls.some(([text]) => /second data service/.test(text))).toBe(false)
+        expect(logger.warn).not.toHaveBeenCalled()
+        expect(logger.error).not.toHaveBeenCalled()
       })
 
       it("with a later payment that is short, it waits and sets nothing aside", async () => {
@@ -436,7 +458,7 @@ describe("PaymentChecker", () => {
         expect((await store.listByKey("payses_1"))[0].status).toBe("in_progress")
         expect(ledger.every((item) => item.kind === "counted")).toBe(true)
         expect(ledger.find((item) => item.txid === "txB")!.block_height).toBe(998)
-        expect(logger.warn).toHaveBeenCalledWith(expect.stringMatching(/waiting for the data services to agree: electrumr does not list txB:0/))
+        expect(logger.warn).not.toHaveBeenCalled()
       })
     })
 
@@ -477,22 +499,22 @@ describe("PaymentChecker", () => {
     expect(await store.listOutputs([A0()])).toHaveLength(1)
   })
 
-  it("re-quotes a payment that first shows up after its quote ended, then judges it", async () => {
+  it("judges a payment that first shows up after its quote ended at the quote stored on the address", async () => {
     const { store, checker, rates } = setup({ [A0()]: [output("tx1", 0, 100_000, 1000)] }, { rate: 200_000 })
 
-    // The quote ended two minutes ago: 100 at 200,000 is now 50,000 satoshis.
+    // The quote ended two minutes ago. The rate has doubled since, and does not matter.
     await seed(store, row({ price_locked_until: NOW - 120_000 }))
     await checker().run()
     const [updated] = await store.listByKey("payses_1")
 
-    expect(rates.getRate).toHaveBeenCalledWith("usd", { fresh: true })
-    expect(updated.expected_satoshis).toBe(50_000)
-    expect(updated.quote_version).toBe(1)
-    expect(updated.price_locked_until).toBeGreaterThan(NOW)
+    expect(rates.getRate).not.toHaveBeenCalled()
+    expect(updated.expected_satoshis).toBe(100_000)
+    expect(updated.quote_version).toBe(0)
+    expect(updated.price_locked_until).toBe(NOW - 120_000)
     expect(updated.status).toBe("in_progress")
   })
 
-  it("values a late payment at the fresh rate: sending the old amount is an overpayment", async () => {
+  it("a late payment that covers the quote is paid in full, whatever the rate has done since", async () => {
     const { store, checker } = setup({ [A0()]: [output("tx1", 0, 100_000, 999)] }, { rate: 200_000 })
 
     await seed(store, row({ price_locked_until: NOW - 120_000 }))
@@ -501,39 +523,40 @@ describe("PaymentChecker", () => {
 
     expect(updated.status).toBe("settled")
     expect(updated.paid_satoshis).toBe(100_000)
-    // 100 fiat quoted for 50,000 satoshis: 100,000 satoshis is worth 200.
-    expect(updated.paid_fiat).toBe(200)
+    expect(updated.paid_fiat).toBe(100)
   })
 
-  it("values a late payment at the fresh rate: the old amount can be a part payment", async () => {
-    const { store, checker } = setup({ [A0()]: [output("tx1", 0, 100_000, 999)] }, { rate: 50_000 })
+  it("a late payment above the quote is overpaid at the quoted price, and one below it is a part payment", async () => {
+    const over = setup({ [A0()]: [output("tx1", 0, 200_000, 999)] }, { rate: 50_000 })
 
-    await seed(store, row({ price_locked_until: NOW - 120_000 }))
-    await checker().run()
-    const [updated] = await store.listByKey("payses_1")
+    await seed(over.store, row({ price_locked_until: NOW - 120_000 }))
+    await over.checker().run()
+    expect((await over.store.listByKey("payses_1"))[0]).toEqual(
+      expect.objectContaining({ status: "settled", paid_satoshis: 200_000, paid_fiat: 200 })
+    )
 
-    // 100 fiat at 50,000 per BSV is 200,000 satoshis expected; 100,000 is half.
-    expect(updated.expected_satoshis).toBe(200_000)
-    expect(updated.status).toBe("settled")
-    expect(updated.paid_fiat).toBe(50)
+    const part = setup({ [A0()]: [output("tx1", 0, 50_000, 999)] }, { rate: 200_000 })
+
+    await seed(part.store, row({ price_locked_until: NOW - 120_000 }))
+    await part.checker().run()
+    expect((await part.store.listByKey("payses_1"))[0]).toEqual(
+      expect.objectContaining({ status: "settled", paid_satoshis: 50_000, paid_fiat: 50 })
+    )
   })
 
-  it("never settles on a stale quote: with no fresh rate it waits and sends nothing", async () => {
+  it("needs no price to judge a late payment, and sets no re-quote wait", async () => {
     const { store, checker, emitted } = setup({ [A0()]: [output("tx1", 0, 100_000, 999)] }, { rate: null })
 
     await seed(store, row({ price_locked_until: NOW - 120_000 }))
     await checker().run()
     const [updated] = await store.listByKey("payses_1")
 
-    expect(updated.requote_pending).toBe(true)
-    expect(updated.status).toBe("new")
-    expect(updated.observed_seq).toBe(0)
-    expect(emitted).toEqual([])
-    // The output is in the ledger, so a later run does not lose it.
-    expect(await store.listOutputs([A0()])).toHaveLength(1)
+    expect(updated.requote_pending).toBe(false)
+    expect(updated.status).toBe("settled")
+    expect(emitted).toEqual([A0()])
   })
 
-  it("does not re-quote a payment seen within a minute of the quote ending", async () => {
+  it("does not ask for a price when a payment is seen within a minute of the quote ending", async () => {
     const { store, checker, rates } = setup({ [A0()]: [output("tx1", 0, 100_000, null)] })
 
     await seed(store, row({ price_locked_until: NOW - 30_000 }))
@@ -577,7 +600,9 @@ describe("PaymentChecker", () => {
 
     expect(outputs.find((item) => item.id === "tx2:0")!.kind).toBe("late")
     expect((await store.listByKey("payses_1"))[0].paid_satoshis).toBe(100_000)
-    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining("after it was settled or canceled"))
+    expect(logger.error).toHaveBeenCalledWith(
+      "BSV payment session payses_1: Paid late, 0.00007000 BSV (txid tx2). Review any late or partial payment before deciding whether to fulfill or refund."
+    )
   })
 
   it("records a payment to a canceled address as late", async () => {
@@ -608,7 +633,8 @@ describe("PaymentChecker", () => {
     await checker().run()
 
     expect((await store.listByKey("payses_1"))[0].status).toBe("new")
-    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining("already recorded for"))
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("already recorded for"))
+    expect(logger.error).not.toHaveBeenCalled()
   })
 
   it("reads active rows at every run and idle rows every 10 minutes", async () => {
@@ -691,8 +717,40 @@ describe("PaymentChecker", () => {
 
     expect(emitted).toHaveLength(4)
     expect(
-      logger.error.mock.calls.filter((call) => /3 days/.test(String(call[0])))
-    ).toHaveLength(1)
+      logger.error.mock.calls.filter((call) => /would not complete its cart/.test(String(call[0])))
+    ).toEqual([
+      [
+        "BSV: payment session payses_1 is paid in the wallet, but Medusa would not complete its cart. It needs attention: the buyer paid.",
+      ],
+    ])
+  })
+
+  it("gives the reason Medusa gave, when this process saw one, in the line that says the order was not placed", async () => {
+    const { store, checker, clock, logger } = setup({})
+    const address = addressAt(8)
+
+    await seed(
+      store,
+      row({
+        id: address,
+        derivation_index: 8,
+        idempotency_key: "payses_8",
+        status: "in_progress",
+        observed_seq: 1,
+        applied_seq: 0,
+        observed_at: NOW - 4 * 86_400_000,
+        last_emitted_at: null,
+        next_check_at: NOW + 1e12,
+      })
+    )
+    recordPlaceFailure(address, new Error("Cart is locked"))
+    clock.now = NOW
+    await checker().run()
+    clearPlaceFailure(address)
+
+    expect(logger.error).toHaveBeenCalledWith(
+      "BSV: payment session payses_8 is paid in the wallet, but Medusa would not complete its cart (Cart is locked). It needs attention: the buyer paid."
+    )
   })
 
   it("stops announcing an address once Medusa has applied it", async () => {
@@ -707,7 +765,7 @@ describe("PaymentChecker", () => {
   it("uses the stored tip when no service answers, and writes the fresh one otherwise", async () => {
     const { store, checker } = setup({ [A0()]: [output("tx1", 0, 100_000, 999)] }, { tip: null })
 
-    await store.setWindow("tip", { value: `${TIP}:${NOW - 60_000}` })
+    await store.setWindow(`tip:${account.id}`, { value: `${TIP}:${NOW - 60_000}` })
     await seed(store, row({ price_locked_until: NOW + 300_000 }))
     await checker().run()
 
@@ -717,7 +775,27 @@ describe("PaymentChecker", () => {
 
     await fresh.checker().run()
 
-    expect((await fresh.store.getWindow("tip"))!.value).toBe(`1234:${NOW}`)
+    expect((await fresh.store.getWindow(`tip:${account.id}`))!.value).toBe(`1234:${NOW}`)
+  })
+
+  it("keeps the tip of each wallet key apart, so a test key and a live key do not share a height", async () => {
+    const live = setup({}, { tip: 905_000 })
+    const test = new PaymentChecker({
+      provider: "bsv_test",
+      xpubId: "other-key",
+      store: live.store,
+      reader: { ...live.reader, tip: jest.fn(async () => ({ height: 1_650_000, provider: "whatsonchain" })) } as any,
+      settings: settingsFor({ xpub: "x" }),
+      logger: live.logger,
+      emit: async () => undefined,
+      now: () => NOW,
+    })
+
+    await live.checker().run()
+    await test.run()
+
+    expect((await live.store.getWindow(`tip:${account.id}`))!.value).toBe(`905000:${NOW}`)
+    expect((await live.store.getWindow("tip:other-key"))!.value).toBe(`1650000:${NOW}`)
   })
 
   it("writes the ledger before it announces anything", async () => {
@@ -772,14 +850,14 @@ describe("PaymentChecker", () => {
     it("uses the tip it was given for this run only: it is not stored and the network tip is not read", async () => {
       const { store, checker, reader } = setup({ [A0()]: [output("tx1", 0, 100_000, 999)] }, { confirmations: 2 })
 
-      await store.setWindow("tip", { value: `990:${NOW - 5000}` })
+      await store.setWindow(`tip:${account.id}`, { value: `990:${NOW - 5000}` })
       await seed(store, row({ status: "in_progress" }))
       // One confirmation at a tip of 999: the row is not settled, so the capture check does not run.
       await checker().run({ only: [A0()], tip: 999 })
 
       expect(reader.tip).not.toHaveBeenCalled()
       // New addresses take their height from the stored tip, which only the data services write.
-      expect((await store.getWindow("tip"))!.value).toBe(`990:${NOW - 5000}`)
+      expect((await store.getWindow(`tip:${account.id}`))!.value).toBe(`990:${NOW - 5000}`)
       expect((await store.getAddress(A0()))!.confirmations).toBe(1)
     })
 

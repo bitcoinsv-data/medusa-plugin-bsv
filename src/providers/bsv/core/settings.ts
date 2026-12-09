@@ -3,20 +3,20 @@ import { ContainerRegistrationKeys, MedusaError } from "@medusajs/framework/util
 
 import { BsvOptions, PriceProviderName, RestChainProviderName } from "../types"
 import { electrumUrlProblem } from "../utils/chain/electrum-client"
-import { parseXpub, XpubError } from "../utils/xpub"
+import { BsvNetwork, parseXpub, XpubError } from "../utils/xpub"
 
 export const DEFAULT_CONFIRMATIONS = 2
 const DEFAULT_PRICE_LOCK_SECONDS = 600
 const MIN_PRICE_LOCK_SECONDS = 300
 const MAX_PRICE_LOCK_SECONDS = 1800
 const DEFAULT_UNDERPAYMENT_TOLERANCE = 0
-const DEFAULT_OVERPAYMENT_TOLERANCE = 0
+const DEFAULT_OVERPAYMENT_TOLERANCE = 0.05
 const DEFAULT_WATCH_DAYS = 7
 export const DEFAULT_ELECTRUM_SERVERS = ["wss://sv2.satoshi.io:50004"]
 export const DEFAULT_MAX_SUBSCRIPTIONS = 1000
 
 const CHAIN_NAMES: RestChainProviderName[] = ["whatsonchain", "bananablocks", "bitails"]
-const PRICE_NAMES: PriceProviderName[] = ["bananablocks", "whatsonchain"]
+const PRICE_NAMES: PriceProviderName[] = ["coingecko", "bananablocks", "whatsonchain"]
 
 export interface Settings {
   confirmations: number
@@ -48,40 +48,46 @@ export function settingsFor(options: BsvOptions): Settings {
 }
 
 /**
- * The warning logged once at start when the deprecated fraction option is
- * used, or undefined. Medusa keeps deprecated code working until a major
- * release.
+ * The warning logged once at start when the deprecated option is set, or
+ * undefined. When both options are set, `paymentTolerance` wins.
  */
 export function deprecationWarning(options: BsvOptions): string | undefined {
-  const value = options.underpaymentTolerance
-
-  if (value === undefined || options.paymentTolerance !== undefined) {
-    return undefined
-  }
-
-  const percent = Number((value * 100).toFixed(8))
-
-  return `The BSV provider option underpaymentTolerance is deprecated and will be removed in 2.0.0. Your value ${value} lets ${percent} % of an order go unpaid. Use paymentTolerance, in percent (for example 1 for 1 %).`
+  return options.underpaymentTolerance === undefined
+    ? undefined
+    : "The `underpaymentTolerance` option is deprecated. Please use `paymentTolerance` instead."
 }
 
-/** A watch window shorter than about an hour ends before a payment has 6 confirmations. */
-export function watchDaysWarning(options: BsvOptions): string | undefined {
-  return typeof options.watchDays === "number" && options.watchDays * 24 < 1
-    ? "The BSV provider option watchDays is shorter than 1 hour. Payments are watched to 6 confirmations only inside that window, so it ends before they get there. Use at least 1 day."
-    : undefined
+/** The network the key belongs to: a `tpub` is the test network, an `xpub` is live. */
+export function networkFor(options: BsvOptions): BsvNetwork {
+  try {
+    return parseXpub(options.xpub).network
+  } catch {
+    return "main"
+  }
 }
 
 /** The ElectrumR live line as configured: off, or the servers and the most addresses followed. */
 export type ElectrumSettings = false | { servers: string[]; maxSubscriptions: number }
 
+/**
+ * The live line is off unless `electrum` is an object: `electrum: {}` turns it
+ * on with the default server. On the test network it also needs `servers`,
+ * because the default server is a live network one.
+ */
 export function electrumFor(options: BsvOptions): ElectrumSettings {
-  if (options.electrum === false) {
+  const given = options.electrum
+
+  if (!given || typeof given !== "object") {
+    return false
+  }
+
+  if (given.servers === undefined && networkFor(options) === "test") {
     return false
   }
 
   return {
-    servers: options.electrum?.servers ?? [...DEFAULT_ELECTRUM_SERVERS],
-    maxSubscriptions: options.electrum?.maxSubscriptions ?? DEFAULT_MAX_SUBSCRIPTIONS,
+    servers: given.servers ?? [...DEFAULT_ELECTRUM_SERVERS],
+    maxSubscriptions: given.maxSubscriptions ?? DEFAULT_MAX_SUBSCRIPTIONS,
   }
 }
 
@@ -189,18 +195,12 @@ export function validateOptions(options: BsvOptions): void {
 
   if (
     options.confirmations !== undefined &&
-    ![1, 2].includes(options.confirmations)
+    ![0, 1, 2].includes(options.confirmations)
   ) {
-    invalid("The BSV provider's confirmations option must be 1 or 2")
+    invalid("The BSV provider's confirmations option must be 0, 1, or 2")
   }
 
   if (options.paymentTolerance !== undefined) {
-    if (options.underpaymentTolerance !== undefined) {
-      invalid(
-        "Set only one of paymentTolerance and underpaymentTolerance in the BSV provider's options. underpaymentTolerance is deprecated: keep paymentTolerance, in percent"
-      )
-    }
-
     if (
       typeof options.paymentTolerance !== "number" ||
       !Number.isFinite(options.paymentTolerance) ||
@@ -244,9 +244,7 @@ export function validateOptions(options: BsvOptions): void {
     )
 
     if (names.size < 2) {
-      invalid(
-        "Capture needs two different data services: list at least two in chainProviders"
-      )
+      invalid("The BSV provider's chainProviders option needs at least two different services")
     }
   }
   validateServices("priceProviders", options.priceProviders, PRICE_NAMES)

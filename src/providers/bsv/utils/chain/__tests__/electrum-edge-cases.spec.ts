@@ -142,7 +142,7 @@ describe("ElectrumR edge cases", () => {
       expect(coolDown).toHaveBeenCalledWith(60)
     })
 
-    it("is not asked again in the same run: two settling rows open one refused link, not two", async () => {
+    it("is never opened by the capture check, so a refused link costs nothing there", async () => {
       const { reader: r } = reader({
         providers: [
           { name: "whatsonchain", baseUrl: WOC },
@@ -157,7 +157,7 @@ describe("ElectrumR edge cases", () => {
         r.beginRun()
         await r.confirmTransactions([PAYMENT])
         await r.confirmTransactions(["cd".repeat(32)])
-        expect(links).toBe(1)
+        expect(links).toBe(0)
       } finally {
         r.close()
       }

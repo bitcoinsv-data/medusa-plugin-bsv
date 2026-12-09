@@ -36,30 +36,27 @@ import {
 } from "../../../modules/bsv-payment/store"
 import {
   BsvOptions,
-  BsvOutputRef,
   BsvPayment,
   BsvPaymentData,
   BsvPaymentStatus,
-  ChainProviderName,
   PaymentProviderKeys,
 } from "../types"
 import {
   deriveAddress,
   fiatToSatoshis,
-  GAP_LIMIT,
-  isMainnetP2pkhAddress,
+  isP2pkhAddress,
   minimumAcceptedSatoshis,
   ParsedXpub,
   parseXpub,
   satoshisToBsvString,
 } from "../utils"
 import { ChainReader, HistoryAnswer } from "../utils/chain/reader"
-import { DEFAULT_PRICE_PROVIDERS, PriceUnavailableError, RateClient } from "../utils/rates"
+import { PriceUnavailableError, RateClient } from "../utils/rates"
 import { IDLE_CHECK_MS } from "./checker"
-import { isOver, isShort, outputConfirmations, roundFiat } from "./ledger"
+import { isOver, isShort, roundFiat, tipWindowId } from "./ledger"
 import { raiseAlert } from "./alerts"
 import { appContainer, bindContainer, sharedStore } from "./runtime"
-import { bsvProviders, deprecationWarning, Settings, settingsFor, validateOptions, watchDaysWarning } from "./settings"
+import { bsvProviders, deprecationWarning, Settings, settingsFor, validateOptions } from "./settings"
 
 /**
  * Payment session statuses a webhook can still move forward, used to narrow
@@ -74,8 +71,6 @@ const OPEN_SESSION_STATUSES = [
 
 /** A cached chain tip older than this is not used to mark where an address starts. */
 const TIP_MAX_AGE_MS = 2 * 60 * 60 * 1000
-/** Addresses with transactions an account may skip, as many as a wallet scans past. */
-const MAX_SKIPPED = GAP_LIMIT
 /** Addresses read ahead in one history call: the bulk routes take 20. */
 const LOOK_AHEAD = 20
 /** Indexes one issuance may go through, skipped ones included. */
@@ -91,13 +86,6 @@ interface LookAhead {
   /** Addresses the data services were asked about. One missing from `answers` had no answer. */
   read: Set<string>
   answers: Map<string, HistoryAnswer>
-}
-
-/** An address skipped at issuance, and the service whose history showed it used. */
-interface Skip {
-  index: number
-  address: string
-  operator: ChainProviderName
 }
 
 
@@ -151,12 +139,6 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     if (deprecated) {
       this.logger_.warn(deprecated)
     }
-
-    const shortWatch = watchDaysWarning(options)
-
-    if (shortWatch) {
-      this.logger_.warn(shortWatch)
-    }
   }
 
   get requiredConfirmations(): number {
@@ -184,6 +166,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
   protected get reader(): ChainReader {
     this.reader_ ??= new ChainReader({
       providers: this.options_.chainProviders,
+      network: this.xpub_.network,
       store: this.store,
       logger: this.logger_,
     })
@@ -264,7 +247,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     context,
   }: UpdatePaymentInput): Promise<UpdatePaymentOutput> {
     const key = this.requireKey_({ data, context })
-    const loaded = await this.sessionData_(key, data)
+    const loaded = await this.sessionData_(key)
     const rows = loaded.rows
     const active = rows[rows.length - 1]
     const fiatAmount = roundFiat(new BigNumber(amount).numeric, currency_code)
@@ -276,7 +259,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       currency_code
     )
 
-    if (active.status === "new" && !active.canceled_at && !active.requote_pending) {
+    if (active.status === "new" && !active.canceled_at) {
       const quoteExpired = active.price_locked_until <= Date.now()
 
       if ((totalChanged || quoteExpired) && outstanding > 0) {
@@ -290,11 +273,11 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       await this.newPayment_(key, active.sequence_no + 1, outstanding, currency_code)
     }
 
-    const rebuilt = await this.sessionData_(key, data)
+    const rebuilt = await this.sessionData_(key)
 
     return {
       data: rebuilt.data,
-      status: this.getStatusFor_(rebuilt.data),
+      status: this.getStatusFor_(rebuilt.data, rebuilt.counted),
     }
   }
 
@@ -317,13 +300,13 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
   }
 
   async getPaymentStatus(input: GetPaymentStatusInput): Promise<GetPaymentStatusOutput> {
-    const { data } = await this.sessionData_(this.requireKey_(input), input.data)
+    const { data, counted } = await this.sessionData_(this.requireKey_(input))
 
-    return { data, status: this.getStatusFor_(data) }
+    return { data, status: this.getStatusFor_(data, counted) }
   }
 
   async retrievePayment(input: RetrievePaymentInput): Promise<RetrievePaymentOutput> {
-    const { data } = await this.sessionData_(this.requireKey_(input), input.data)
+    const { data } = await this.sessionData_(this.requireKey_(input))
 
     return { data }
   }
@@ -335,7 +318,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
    */
   async capturePayment(input: CapturePaymentInput): Promise<CapturePaymentOutput> {
     const key = this.requireKey_(input)
-    const { data, rows } = await this.sessionData_(key, input.data)
+    const { data, rows } = await this.sessionData_(key)
 
     if (!this.isPaid_(data)) {
       throw new MedusaError(
@@ -412,7 +395,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
             satoshis: row.paid_satoshis,
             txid: row.txid,
             session_id: row.session_id ?? key,
-            message: `A payment was already received for a payment session that was removed; reconcile it. Address ${row.id}, transaction ${row.txid}, ${row.paid_satoshis} satoshis.`,
+            message: deletedPaidSession(row.session_id ?? key),
           })
         }
 
@@ -439,7 +422,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
             satoshis: output.satoshis,
             txid: output.txid,
             session_id: row.session_id ?? key,
-            message: `A payment was already received for a payment session that was removed; reconcile it. Address ${row.id}, transaction ${output.txid}, ${output.satoshis} satoshis.`,
+            message: deletedPaidSession(row.session_id ?? key),
           })
         }
 
@@ -455,7 +438,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       })
     }
 
-    const { data } = await this.sessionData_(key, input.data)
+    const { data } = await this.sessionData_(key)
 
     return { data }
   }
@@ -475,7 +458,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
   }: ProviderWebhookPayload["payload"]): Promise<WebhookActionResult> {
     const address = (data as { address?: unknown } | undefined)?.address
 
-    if (!isMainnetP2pkhAddress(address)) {
+    if (!isP2pkhAddress(address)) {
       return { action: PaymentActions.NOT_SUPPORTED }
     }
 
@@ -494,7 +477,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       return { action: PaymentActions.NOT_SUPPORTED }
     }
 
-    const { data: updated, rows } = await this.sessionData_(row.idempotency_key)
+    const { data: updated, rows, counted } = await this.sessionData_(row.idempotency_key)
 
     // Only the action and the session id travel back to the payment module, so
     // what was seen is written to the session here. Without it, the
@@ -510,7 +493,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     }
 
     // PENDING_AUTHORIZATION places the order; PENDING (nothing seen) does not.
-    switch (this.getStatusFor_(updated)) {
+    switch (this.getStatusFor_(updated, counted)) {
       case PaymentSessionStatus.CAPTURED:
         return { action: PaymentActions.SUCCESSFUL, data: webhookData }
       case PaymentSessionStatus.AUTHORIZED:
@@ -593,7 +576,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     }
   }
 
-  /** Raises a merchant alert: log, event and admin feed. Never throws. */
+  /** Raises a merchant alert: the log line and the event. Never throws. */
   protected alert_(alert: Parameters<typeof raiseAlert>[1]): Promise<boolean> {
     return raiseAlert(
       {
@@ -629,7 +612,11 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     }
   }
 
-  /** A new address for `fiatAmount`, quoted at the current rate. */
+  /**
+   * A new address for `fiatAmount`, quoted at the current rate. An address
+   * whose transaction history shows it used is passed over, as the next unused
+   * address of the account is the one handed out.
+   */
   protected async newPayment_(
     key: string,
     sequenceNo: number,
@@ -637,17 +624,12 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     currencyCode: string
   ): Promise<AddressRow> {
     const rate = await this.rate_(currencyCode)
-    // Addresses skipped because their transaction history shows them used,
-    // since the last second opinion.
-    const used: Skip[] = []
-    // Skipped addresses to record as used for the gap check, not yet written.
-    let known: Skip[] = []
     let window: LookAhead | undefined
 
     try {
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
-        let index = await this.store.allocateIndex(this.xpub_.id)
-        let address = deriveAddress(this.xpub_, index).address
+        const index = await this.store.allocateIndex(this.xpub_.id)
+        const address = deriveAddress(this.xpub_, index).address
 
         if (!window?.own.has(address) && !window?.read.has(address)) {
           window = await this.lookAhead_(index)
@@ -658,40 +640,11 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
           continue
         }
 
-        // An address the wallet already used is skipped; the index stays spent.
+        // An address the wallet already used is passed over; the index stays spent.
         // An address no service could answer for is handed out: outputs older
         // than the address are never counted.
-        const answer = window.answers.get(address)
-
-        if (answer?.used) {
-          const skip = { index, address, operator: answer.operator }
-
-          used.push(skip)
-          known.push(skip)
-          this.logger_.warn(
-            `BSV address at index ${index} already has transactions (${answer.operator}). Skipping it.`
-          )
-
-          if (used.length < MAX_SKIPPED) {
-            continue
-          }
-
-          const opinion = await this.secondOpinion_(used)
-
-          if (!opinion.handed) {
-            throw new MedusaError(
-              MedusaError.Types.NOT_ALLOWED,
-              "The next 20 addresses of this account already have transactions. Paste the extended public key of an account that only this store uses."
-            )
-          }
-
-          // A skip no other service confirmed is not recorded as used.
-          known = known.filter(
-            (item) => !used.includes(item) || opinion.confirmed.has(item.address)
-          )
-          index = opinion.handed.index
-          address = opinion.handed.address
-          used.length = 0
+        if (window.answers.get(address)?.used) {
+          continue
         }
 
         const now = Date.now()
@@ -734,11 +687,6 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
           missing_reads: 0,
           invalid_at: null,
         }
-
-        // The skips of this issuance count as used in the gap check below.
-        await this.recordSkips_(known)
-        known = []
-
         let inserted: boolean
 
         try {
@@ -755,73 +703,19 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
         }
 
         if (inserted) {
-          await this.warnIfBeyondGap_(index)
-
           return row
         }
       }
-    } finally {
-      // When the issuance fails, the skips it made stay spent and are recorded too.
-      await this.recordSkips_(known)
+
+      this.logger_.error("BSV could not start: no unused address was found")
+    } catch (error) {
+      this.logger_.error(`BSV could not start: ${error instanceof Error ? error.message : String(error)}`)
     }
 
     throw new MedusaError(
       MedusaError.Types.UNEXPECTED_STATE,
-      "No new BSV address could be handed out. Please try again shortly."
+      "The payment service is not available. Please try again shortly."
     )
-  }
-
-  /** Records skipped addresses as used for the gap check. A failure is logged, not thrown. */
-  protected async recordSkips_(skips: Skip[]): Promise<void> {
-    if (!skips.length) {
-      return
-    }
-
-    try {
-      await this.store.recordSkipped(
-        skips.map((skip) => ({
-          id: skip.address,
-          xpub_id: this.xpub_.id,
-          derivation_index: skip.index,
-          reported_by: skip.operator,
-        }))
-      )
-    } catch (error) {
-      this.logger_.error(
-        `Could not record ${skips.length} skipped BSV addresses for the gap check: ${(error as Error).message}`
-      )
-    }
-  }
-
-  /**
-   * BIP44: wallets stop scanning after 20 unused addresses in a row, and
-   * "Wallet software should warn when the user is trying to exceed the gap
-   * limit on an external chain by generating a new address." Logged once per
-   * run of unused addresses, claimed in the database so a restart does not
-   * repeat it. A failure is logged, never thrown: the address is already
-   * handed out, and the next address of the run tries again.
-   */
-  protected async warnIfBeyondGap_(index: number): Promise<void> {
-    try {
-      const lastUsed = await this.store.lastUsedBelow(this.xpub_.id, index)
-      const from = lastUsed === null ? 0 : lastUsed + 1
-
-      if (index - from < GAP_LIMIT) {
-        return
-      }
-
-      if (!(await this.store.claimGapWarning(this.xpub_.id, from))) {
-        return
-      }
-
-      this.logger_.warn(
-        `BSV address number ${index} was handed out, and the ${index - from} addresses before it (numbers ${from} to ${index - 1}) have no payment we know of. Wallets stop scanning after ${GAP_LIMIT} unused addresses, so raise your wallet's gap limit or rescan the account to see payments to address ${index} and later ones.`
-      )
-    } catch (error) {
-      this.logger_.error(
-        `The gap check for BSV address number ${index} failed: ${(error as Error).message}`
-      )
-    }
   }
 
   /**
@@ -851,35 +745,6 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     }
 
     return { own, read, answers }
-  }
-
-  /**
-   * Before a payment is refused, another data service must also list
-   * transactions for every skipped address. Returns the first skipped address
-   * no other service shows as used, which is handed out instead: one
-   * service's answer can never refuse payments. Also returns the skipped
-   * addresses another service confirmed.
-   */
-  protected async secondOpinion_(
-    used: Skip[]
-  ): Promise<{ handed?: { index: number; address: string }; confirmed: Set<string> }> {
-    const first = [...new Set(used.map((item) => item.operator))]
-    const answers = await this.reader.addressHistory(
-      used.map((item) => item.address),
-      { notFrom: first }
-    )
-    const confirmed = new Set(
-      used.filter((item) => answers.get(item.address)?.used === true).map((item) => item.address)
-    )
-    const handed = used.find((item) => !confirmed.has(item.address))
-
-    if (handed) {
-      this.logger_.warn(
-        `${first.join(" and ")} listed transactions for the next 20 BSV addresses, but no other data service confirmed it for the address at index ${handed.index}. That address is handed out.`
-      )
-    }
-
-    return { handed, confirmed }
   }
 
   /** Re-quotes an address at the current rate; the address stays. */
@@ -923,7 +788,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
   }
 
   private async cachedTip_(now: number): Promise<number | null> {
-    const tip = await this.store.getWindow("tip")
+    const tip = await this.store.getWindow(tipWindowId(this.xpub_.id))
 
     if (!tip?.value) {
       return null
@@ -934,15 +799,16 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     return Number.isFinite(height) && now - at < TIP_MAX_AGE_MS ? height : null
   }
 
-  /**
-   * The session data, rebuilt from the tables. `claimed` is the data the
-   * caller holds: an address in it that belongs to another session is listed
-   * as rejected and logged, and never counted.
-   */
+  /** The session data, rebuilt from the tables. */
   protected async sessionData_(
-    key: string,
-    claimed?: Record<string, unknown>
-  ): Promise<{ data: BsvPaymentData; rows: AddressRow[]; outputs: OutputRow[] }> {
+    key: string
+  ): Promise<{
+    data: BsvPaymentData
+    rows: AddressRow[]
+    outputs: OutputRow[]
+    /** Satoshis counted on the active address. */
+    counted: number
+  }> {
     const rows = await this.store.listByKey(key)
 
     if (!rows.length) {
@@ -954,11 +820,8 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
 
     const own = new Set(rows.map((row) => row.id))
     const outputs = await this.store.listOutputs([...own])
-    const tipRow = await this.store.getWindow("tip")
-    const tip = tipRow?.value ? Number(tipRow.value.split(":")[0]) : null
-    const rejected = await this.rejectedFor_(key, claimed, own, tip)
     const payments = rows.map((row) =>
-      this.toPayment_(row, outputs.filter((output) => output.address === row.id), tip)
+      this.toPayment_(row)
     )
     const active = rows[rows.length - 1]
     const activePayment = payments[payments.length - 1]
@@ -981,7 +844,6 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       expected_fiat: active.fiat_amount,
       expected_satoshis: active.expected_satoshis,
       bsv_price: active.bsv_price,
-      price_source: active.price_source ?? undefined,
       price_locked_until: active.price_locked_until,
       payment_status: activePayment.payment_status,
       confirmations: active.confirmations,
@@ -992,9 +854,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       underpaid: false,
       overpaid: settledRows.some((row) => isOver(row, this.settings_)),
       invalid: rows.some((row) => Boolean(row.invalid_at)),
-      late_outputs: payments.flatMap((payment) => payment.late_outputs ?? []),
-      rejected_outputs: rejected,
-      credits: this.credits_(),
+      credits: this.credits_(rows),
 
       captured_at: active.captured_at,
       canceled_at: active.canceled_at,
@@ -1005,71 +865,22 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     data.underpaid =
       !this.isPaid_(data) && settledRows.some((row) => isShort(row, this.settings_))
 
-    return { data, rows, outputs }
-  }
+    const counted = outputs
+      .filter((output) => output.address === active.id && output.kind === "counted")
+      .reduce((sum, output) => sum + output.satoshis, 0)
 
-  private async rejectedFor_(
-    key: string,
-    claimed: Record<string, unknown> | undefined,
-    own: Set<string>,
-    tip: number | null
-  ): Promise<BsvOutputRef[]> {
-    const mentioned = new Set<string>()
-
-    if (typeof claimed?.address === "string") {
-      mentioned.add(claimed.address)
-    }
-
-    for (const payment of (claimed?.payments as { address?: string }[] | undefined) ?? []) {
-      if (payment?.address) {
-        mentioned.add(payment.address)
-      }
-    }
-
-    const foreign = [...mentioned].filter((address) => !own.has(address))
-
-    if (!foreign.length) {
-      return []
-    }
-
-    const rows = (await this.store.listAddresses(foreign)).filter(
-      (row) => row.idempotency_key !== key
-    )
-
-    if (!rows.length) {
-      return []
-    }
-
-    const outputs = await this.store.listOutputs(rows.map((row) => row.id))
-
-    this.logger_.error(
-      `Payment session ${key} carries BSV addresses that were handed out for another session. Their outputs were not counted.`
-    )
-
-    return outputs.map((output) => ref(output, tip))
+    return { data, rows, outputs, counted }
   }
 
   /**
-   * WhatsOnChain asks for a credit when it is used without a key, for the
-   * chain data and for the price alike.
+   * CoinGecko's API terms ask for its credit wherever its price is used. No
+   * other credit is shown.
    */
-  private credits_(): string[] {
-    const keyless = (list: (string | { name: string; apiKey?: string })[] | undefined) =>
-      (list ?? ["whatsonchain"]).some((item) => {
-        const config = typeof item === "string" ? { name: item } : item
-
-        return config.name === "whatsonchain" && !config.apiKey
-      })
-    const prices = this.options_.priceProviders ?? DEFAULT_PRICE_PROVIDERS
-
-    return keyless(this.options_.chainProviders) || keyless(prices as never)
-      ? ["Powered by WhatsOnChain"]
-      : []
+  private credits_(rows: AddressRow[]): string[] {
+    return rows.some((row) => row.price_source === "coingecko") ? ["Powered by CoinGecko"] : []
   }
 
-  protected toPayment_(row: AddressRow, outputs: OutputRow[], tip: number | null): BsvPayment {
-    const counted = outputs.filter((output) => output.kind === "counted")
-
+  protected toPayment_(row: AddressRow): BsvPayment {
     return {
       address: row.id,
       expected_fiat: row.fiat_amount,
@@ -1086,15 +897,6 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       paid_satoshis: row.paid_satoshis,
       paid_fiat: row.paid_fiat,
       txid: row.txid,
-      canceled: Boolean(row.canceled_at),
-      invalid: Boolean(row.invalid_at),
-      outputs: counted.map((output) => ref(output, tip)),
-      late_outputs: outputs
-        .filter((output) => output.kind === "late" || output.kind === "before_issue")
-        .map((output) => ref(output, tip)),
-      rejected_outputs: outputs
-        .filter((output) => output.kind === "rejected")
-        .map((output) => ref(output, tip)),
     }
   }
 
@@ -1123,7 +925,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
    * may still send the remainder, and a settled shortfall gets a new address
    * for it.
    */
-  protected getStatusFor_(data: BsvPaymentData): PaymentSessionStatus {
+  protected getStatusFor_(data: BsvPaymentData, counted: number): PaymentSessionStatus {
     if (data.canceled_at) {
       return PaymentSessionStatus.CANCELED
     }
@@ -1140,8 +942,6 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       }
 
       if (active.payment_status === BsvPaymentStatus.IN_PROGRESS) {
-        const counted = (active.outputs ?? []).reduce((sum, output) => sum + output.satoshis, 0)
-
         return counted >=
           minimumAcceptedSatoshis(active.expected_satoshis, this.underpaymentTolerance)
           ? PaymentSessionStatus.PENDING_AUTHORIZATION
@@ -1181,13 +981,9 @@ function sumPaidFiat(rows: AddressRow[], currencyCode: string): number {
   return roundFiat(rows.reduce((total, row) => total + row.paid_fiat, 0), currencyCode)
 }
 
-function ref(output: OutputRow, tip: number | null): BsvOutputRef {
-  return {
-    txid: output.txid,
-    vout: output.vout,
-    satoshis: output.satoshis,
-    confirmations: outputConfirmations(output.block_height, tip),
-  }
+/** The log line and the alert for money that reached a payment session that was deleted. */
+function deletedPaidSession(sessionId: string): string {
+  return `The Medusa checkout session for this payment no longer exists (BSV payment session ${sessionId}). Funds were received for it, but no Medusa order is confirmed. Review the payment before you contact the customer.`
 }
 
 export default BsvBase

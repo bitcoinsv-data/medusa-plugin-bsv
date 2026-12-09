@@ -3,7 +3,7 @@ import { Hash, PublicKey, Utils } from "@bsv/sdk"
 
 import {
   deriveAddress,
-  isMainnetP2pkhAddress,
+  isP2pkhAddress,
   parseXpub,
   scriptForAddress,
   scripthashForAddress,
@@ -68,6 +68,7 @@ describe("parseXpub", () => {
     const parsed = parseXpub(V1_ACCOUNT)
 
     expect(parsed.account.depth).toBe(3)
+    expect(parsed.network).toBe("main")
     expect(parsed.id).toMatch(/^[0-9a-f]{64}$/)
     expect(parsed.id).not.toContain(V1_ACCOUNT.slice(0, 12))
   })
@@ -83,24 +84,65 @@ describe("parseXpub", () => {
       parseXpub(V1_XPRV_ROOT)
       throw new Error("should have thrown")
     } catch (error) {
-      expect((error as Error).message).toMatch(/not the private key/)
+      expect((error as Error).message).toMatch(/^Invalid wallet format: .*private key/)
       expect((error as Error).message).not.toContain(V1_XPRV_ROOT)
     }
   })
 
-  it("refuses keys that are not account keys", () => {
-    expect(() => parseXpub(V1_M0H)).toThrow(/depth 1/)
-    expect(() => parseXpub(V1_ROOT)).toThrow(/depth 0/)
-    expect(() => parseXpub(V1_M0H_1)).toThrow(/depth 2/)
-    expect(() => parseXpub(V1_ACCOUNT_2)).toThrow(/depth 4/)
+  it("refuses a test network private key (tprv)", () => {
+    const bytes = Utils.fromBase58Check(V1_XPRV_ROOT, undefined, 4).data as number[]
+    const tprv = Utils.toBase58Check(bytes, [0x04, 0x35, 0x83, 0x94])
+
+    expect(() => parseXpub(tprv)).toThrow(/^Invalid wallet format: .*private key/)
   })
 
-  it("refuses a test network key", () => {
-    const bytes = Utils.fromBase58Check(V1_ACCOUNT, undefined, 4)
-      .data as number[]
-    const testnet = Utils.toBase58Check(bytes, [0x04, 0x35, 0x87, 0xcf])
+  it("gives every unreadable key the same plain form", () => {
+    expect(() => parseXpub("")).toThrow(/^Invalid wallet format: /)
+    expect(() => parseXpub("not a key")).toThrow(/^Invalid wallet format: /)
+    expect(() => parseXpub(VECTOR_5[1])).toThrow(/^Invalid wallet format: /)
+  })
 
-    expect(() => parseXpub(testnet)).toThrow(/test network/)
+  it("accepts a key of any depth", () => {
+    expect(parseXpub(V1_ROOT).account.depth).toBe(0)
+    expect(parseXpub(V1_M0H).account.depth).toBe(1)
+    expect(parseXpub(V1_M0H_1).account.depth).toBe(2)
+    expect(parseXpub(V1_ACCOUNT_2).account.depth).toBe(4)
+  })
+
+  it("derives receive addresses M/0/i from the key as it is given, at any depth", () => {
+    const parsed = parseXpub(V1_ROOT)
+    const expected = HD.fromString(V1_ROOT).deriveChild(0).deriveChild(3)
+
+    expect(deriveAddress(parsed, 3).address).toBe(expected.pubKey.toAddress("mainnet"))
+  })
+
+  it("runs a test network key (tpub) in test mode, at any depth", () => {
+    const asTest = (key: string) =>
+      Utils.toBase58Check(
+        Utils.fromBase58Check(key, undefined, 4).data as number[],
+        [0x04, 0x35, 0x87, 0xcf]
+      )
+    const tpub = asTest(V1_ACCOUNT)
+    const parsed = parseXpub(tpub)
+    const live = parseXpub(V1_ACCOUNT)
+
+    expect(tpub.startsWith("tpub")).toBe(true)
+    expect(parsed.network).toBe("test")
+    expect(parsed.account.depth).toBe(3)
+    expect(parseXpub(asTest(V1_ROOT)).network).toBe("test")
+    // The same account on the two networks is two different accounts.
+    expect(parsed.id).not.toBe(live.id)
+
+    const address = deriveAddress(parsed, 0)
+
+    expect(address.address).toMatch(/^[mn][1-9A-HJ-NP-Za-km-z]{25,33}$/)
+    expect(address.address).toBe(
+      HD.fromString(V1_ACCOUNT).deriveChild(0).deriveChild(0).pubKey.toAddress("testnet")
+    )
+    // The script is the one of the live address of the same key.
+    expect(address.script).toBe(deriveAddress(live, 0).script)
+    expect(scriptForAddress(address.address)).toBe(address.script)
+    expect(isP2pkhAddress(address.address)).toBe(true)
   })
 
   it("refuses empty and non-string values", () => {
@@ -174,11 +216,12 @@ describe("addresses and scripts", () => {
     )
   })
 
-  it("refuses a bad checksum and anything that is not a mainnet P2PKH address", () => {
-    expect(isMainnetP2pkhAddress("16ZqP5Tb22KJuvSAbjNkoiZs13mmRmexZB")).toBe(false)
-    expect(isMainnetP2pkhAddress("")).toBe(false)
-    expect(isMainnetP2pkhAddress(undefined)).toBe(false)
-    expect(isMainnetP2pkhAddress("mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn")).toBe(false)
+  it("accepts a live or test network P2PKH address and refuses a bad checksum or anything else", () => {
+    expect(isP2pkhAddress("16ZqP5Tb22KJuvSAbjNkoiZs13mmRmexZA")).toBe(true)
+    expect(isP2pkhAddress("mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn")).toBe(true)
+    expect(isP2pkhAddress("16ZqP5Tb22KJuvSAbjNkoiZs13mmRmexZB")).toBe(false)
+    expect(isP2pkhAddress("")).toBe(false)
+    expect(isP2pkhAddress(undefined)).toBe(false)
     expect(() => scriptForAddress("not an address")).toThrow(XpubError)
   })
 })
@@ -198,7 +241,7 @@ describe("script hashes", () => {
     )
   })
 
-  it("refuses what is not a mainnet P2PKH address", () => {
+  it("refuses what is not a P2PKH address", () => {
     expect(() => scripthashForAddress("not an address")).toThrow(XpubError)
   })
 })

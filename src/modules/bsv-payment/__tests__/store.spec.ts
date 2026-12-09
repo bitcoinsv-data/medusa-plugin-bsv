@@ -2,104 +2,9 @@ import { readdirSync, readFileSync } from "fs"
 import path from "path"
 import { Pool } from "pg"
 
-import { AddressRow, BsvStore, OutputKind, PgStore } from "../store"
+import { AddressRow, BsvStore, PgStore } from "../store"
 import { row } from "../../../providers/bsv/core/__tests__/helpers"
 import { MemoryStore } from "./memory-store"
-
-// Run on both stores, so the in-memory store of the unit tests answers as the SQL does.
-async function gapFixture(store: BsvStore, xpub: string) {
-  const other = `${xpub}:other`
-  const hand = async (account: string, index: number) => {
-    const id = `${account}-${index}`
-
-    await store.insertAddress(row({ id, xpub_id: account, derivation_index: index, idempotency_key: `key-${id}` }))
-  }
-  const pay = async (account: string, index: number, kind: OutputKind = "counted") => {
-    const address = `${account}-${index}`
-
-    await store.claimOutput({
-      id: `${address}:0`,
-      txid: address,
-      vout: 0,
-      address,
-      satoshis: 1,
-      block_height: 1,
-      first_seen_at: Date.now(),
-      reported_by: "x",
-      kind,
-    })
-  }
-  const skip = (account: string, index: number) =>
-    store.recordSkipped([
-      { id: `${account}-skip-${index}`, xpub_id: account, derivation_index: index, reported_by: "whatsonchain" },
-    ])
-
-  // Handed out 0 to 6, 8, 10 to 14 and 16; 3 paid (rejected output), 12 paid,
-  // 16 paid; 7 and 9 skipped as used; 15 has no row and no record.
-  for (const index of [0, 1, 2, 3, 4, 5, 6, 8, 10, 11, 12, 13, 14, 16]) {
-    await hand(xpub, index)
-  }
-  await pay(xpub, 3, "rejected")
-  await pay(xpub, 12)
-  await pay(xpub, 16)
-  await skip(xpub, 7)
-  await skip(xpub, 9)
-  // Recording a skip twice changes nothing.
-  await skip(xpub, 9)
-  // A skip record for an address handed out after all (a second opinion did
-  // not confirm it) does not count.
-  await store.recordSkipped([
-    { id: `${xpub}-13`, xpub_id: xpub, derivation_index: 13, reported_by: "whatsonchain" },
-  ])
-  // Another account's paid row, handed rows and skip change nothing.
-  await hand(other, 20)
-  await pay(other, 20)
-  await hand(other, 1)
-  await skip(other, 2)
-}
-
-const gapCases = (make: () => Promise<{ store: BsvStore; xpub: string }>) => {
-  it("finds the highest index below a given one that received an output or was skipped as used", async () => {
-    const { store, xpub } = await make()
-
-    await gapFixture(store, xpub)
-
-    expect(await store.lastUsedBelow(xpub, 0)).toBeNull()
-    expect(await store.lastUsedBelow(xpub, 3)).toBeNull()
-    // An output of any kind counts.
-    expect(await store.lastUsedBelow(xpub, 4)).toBe(3)
-    expect(await store.lastUsedBelow(xpub, 7)).toBe(3)
-    expect(await store.lastUsedBelow(xpub, 8)).toBe(7)
-    expect(await store.lastUsedBelow(xpub, 12)).toBe(9)
-    expect(await store.lastUsedBelow(xpub, 13)).toBe(12)
-    expect(await store.lastUsedBelow(xpub, 14)).toBe(12)
-    // An index with no row and no record is not used; a used index above is not looked at.
-    expect(await store.lastUsedBelow(xpub, 16)).toBe(12)
-    expect(await store.lastUsedBelow(xpub, 17)).toBe(16)
-    expect(await store.lastUsedBelow(xpub, 1000)).toBe(16)
-    expect(await store.lastUsedBelow(`${xpub}:none`, 1000)).toBeNull()
-  })
-
-  it("gives the gap warning of a run to one caller only", async () => {
-    const { store, xpub } = await make()
-
-    expect(await store.claimGapWarning(xpub, 0)).toBe(true)
-    expect(await store.claimGapWarning(xpub, 0)).toBe(false)
-    expect(await store.claimGapWarning(`${xpub}:other`, 0)).toBe(true)
-    // A new run; the first one stays claimed, also when its check comes last.
-    expect(await store.claimGapWarning(xpub, 23)).toBe(true)
-    expect(await store.claimGapWarning(xpub, 23)).toBe(false)
-    expect(await store.claimGapWarning(xpub, 0)).toBe(false)
-
-    // Many checkouts at the same moment: one wins.
-    const claims = await Promise.all(Array.from({ length: 12 }, () => store.claimGapWarning(xpub, 40)))
-
-    expect(claims.filter(Boolean)).toHaveLength(1)
-    // The row has no expiry, so the job's purge keeps it.
-    await store.purgeWindows(Date.now() + 86_400_000)
-    expect(await store.claimGapWarning(xpub, 40)).toBe(false)
-  })
-}
 
 function watchCases(make: () => Promise<{ store: BsvStore; xpub: string; id: (name: string) => string }>) {
   it("lists settled rows to watch, captured or not, least recently read first, and leaves out the rest", async () => {
@@ -176,10 +81,6 @@ describe("MemoryStore release 1.0.1 queries", () => {
 
     return { store: new MemoryStore(), xpub: `acct-w${n}`, id: (name) => `${name}-${n}` }
   })
-})
-
-describe("MemoryStore gap queries", () => {
-  gapCases(async () => ({ store: new MemoryStore(), xpub: "acct" }))
 })
 
 // Runs against a real PostgreSQL when BSV_TEST_DATABASE_URL is set, skipped
@@ -491,11 +392,5 @@ describeDb("PgStore on PostgreSQL", () => {
 
       return { store, xpub: `acct-w${n}-${process.pid}`, id: (name) => `${name}-pg${n}` }
     })
-  })
-
-  describe("gap queries", () => {
-    let n = 0
-
-    gapCases(async () => ({ store, xpub: `acct-gap-${(n += 1)}` }))
   })
 })

@@ -11,9 +11,14 @@ jest.mock("@medusajs/medusa/core-flows", () => ({
   processPaymentWorkflowId: "process-payment-workflow",
 }))
 
+const failures = new Map<string, string>()
+
 jest.mock("../../providers/bsv/core/runtime", () => ({
   bindContainer: jest.fn(),
   sharedStore: () => mockStore.current,
+  recordPlaceFailure: (address: string, error: unknown) =>
+    failures.set(address, error instanceof Error ? error.message : String(error)),
+  clearPlaceFailure: (address: string) => failures.delete(address),
 }))
 
 const buildContainer = ({
@@ -133,6 +138,7 @@ describe("bsvPaymentObservedHandler", () => {
     const { container, workflowEngine } = buildContainer({
       action: PaymentActions.SUCCESSFUL,
       captured: true,
+      orders: [{ order_id: "order_1" }],
     })
 
     await run(container)
@@ -141,11 +147,40 @@ describe("bsvPaymentObservedHandler", () => {
     expect(await applied()).toBe(3)
   })
 
+  it("places the order of a payment that was captured while the cart was refused, and keeps the address unapplied while it is refused again", async () => {
+    const { container, workflowEngine } = buildContainer({
+      action: PaymentActions.SUCCESSFUL,
+      captured: true,
+    })
+
+    await run(container)
+
+    expect(workflowEngine.run).toHaveBeenCalledWith("complete-cart", { input: { id: "cart_1" } })
+    expect(await applied()).toBe(3)
+
+    await mockStore.current!.updateAddress(addressAt(0), { applied_seq: 1 })
+    const refused = buildContainer({ action: PaymentActions.SUCCESSFUL, captured: true, fail: true })
+
+    await expect(run(refused.container)).rejects.toThrow(/workflow failed/)
+    expect(await applied()).toBe(1)
+  })
+
   it("does not mark the address applied when the workflow fails, so it is announced again", async () => {
     const { container } = buildContainer({ action: PaymentActions.SUCCESSFUL, fail: true })
 
     await expect(run(container)).rejects.toThrow(/workflow failed/)
     expect(await applied()).toBe(1)
+  })
+
+  it("keeps the reason Medusa gave while the order is not placed, and forgets it once it is", async () => {
+    const failing = buildContainer({ action: PaymentActions.SUCCESSFUL, fail: true })
+
+    await expect(run(failing.container)).rejects.toThrow(/workflow failed/)
+    expect(failures.get(addressAt(0))).toMatch(/workflow failed/)
+
+    await run(buildContainer({ action: PaymentActions.SUCCESSFUL }).container)
+
+    expect(failures.has(addressAt(0))).toBe(false)
   })
 
   it("marks only what was observed when it started as applied", async () => {

@@ -95,8 +95,8 @@ describe("reads for a live notice", () => {
     expect(server.connections).toBe(1)
   })
 
-  it("with no live line up in this process, skips ElectrumR quietly: one info line an hour, no warning", async () => {
-    const logger = { warn: jest.fn(), info: jest.fn() }
+  it("with no live line up in this process, skips ElectrumR quietly: one debug line an hour, no warning", async () => {
+    const logger = { warn: jest.fn(), info: jest.fn(), debug: jest.fn() }
     const time = { value: Date.UTC(2026, 11, 3, 12) }
     const { reader: r } = make({ electrumShared: () => undefined, logger, now: () => time.value })
     const runs = async (count: number) => {
@@ -112,15 +112,16 @@ describe("reads for a live notice", () => {
 
     expect(server.connections).toBe(0)
     expect(logger.warn.mock.calls.filter(([text]) => /electrum/i.test(String(text)))).toHaveLength(0)
-    expect(logger.info).toHaveBeenCalledTimes(1)
-    expect(logger.info.mock.calls[0][0]).toBe(
+    expect(logger.info).not.toHaveBeenCalled()
+    expect(logger.debug).toHaveBeenCalledTimes(1)
+    expect(logger.debug.mock.calls[0][0]).toBe(
       "ElectrumR is read only by the process that holds the live line while its link is up; this check uses the other data services."
     )
-    expect(logger.info.mock.calls[0][0]).not.toMatch(/another process/)
+    expect(logger.debug.mock.calls[0][0]).not.toMatch(/another process/)
 
     // An hour later it is said once more.
     time.value += 3_600_000
     await runs(2)
-    expect(logger.info).toHaveBeenCalledTimes(2)
+    expect(logger.debug).toHaveBeenCalledTimes(2)
   })
 })

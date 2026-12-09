@@ -34,6 +34,7 @@ interface Logger {
   info(message: string): void
   warn(message: string): void
   error(message: string): void
+  debug?(message: string): void
 }
 
 export interface ListenerDeps {
@@ -216,7 +217,7 @@ export class PaymentListener {
   }
 
   private failed_(error: unknown): void {
-    this.deps.logger.warn(`Live payment detection hit an error: ${(error as Error)?.message}. The 15 second check covers payments meanwhile.`)
+    this.deps.logger.debug?.(`Live payment detection hit an error: ${(error as Error)?.message}. The 15 second check covers payments meanwhile.`)
   }
 
   /** The holder's own timer: renews, or lets go the moment it cannot. */
@@ -234,7 +235,7 @@ export class PaymentListener {
       )
 
       if (!renewed) {
-        this.deps.logger.warn(
+        this.deps.logger.debug?.(
           "Live payment detection was taken over by another process. This one closed its link."
         )
         this.release_()
@@ -246,7 +247,7 @@ export class PaymentListener {
     } catch (error) {
       // A lease that could not be renewed for its whole length may be someone else's by now.
       if (this.now() - this.lastRenew >= this.timing.leaseTtlMs) {
-        this.deps.logger.warn(
+        this.deps.logger.debug?.(
           `Live payment detection could not renew its lease and closed its link: ${(error as Error).message}`
         )
         this.release_()
@@ -485,7 +486,7 @@ export class PaymentListener {
 
       await this.follow_(client, toFollow)
     } catch (error) {
-      this.deps.logger.warn(`Live payment detection could not update its list: ${(error as Error).message}`)
+      this.deps.logger.debug?.(`Live payment detection could not update its list: ${(error as Error).message}`)
     } finally {
       this.syncing = false
     }
@@ -608,7 +609,7 @@ export class PaymentListener {
   private async afterError_(error: unknown): Promise<boolean> {
     if (error instanceof ElectrumError && error.kind === "server" && error.code === -32000) {
       if (this.now() >= this.pausedUntil) {
-        this.deps.logger.warn(
+        this.deps.logger.debug?.(
           "The ElectrumR server says the session allowance is used up. Live payment detection waits a minute. The 15 second check covers payments meanwhile."
         )
       }
@@ -664,7 +665,7 @@ export class PaymentListener {
         await this.wake_(progressing)
       }
     } catch (error) {
-      this.deps.logger.warn(`Live payment detection could not look at a new block: ${(error as Error).message}`)
+      this.deps.logger.debug?.(`Live payment detection could not look at a new block: ${(error as Error).message}`)
     }
   }
 
@@ -673,7 +674,7 @@ export class PaymentListener {
     try {
       await this.deps.store.nudge(addresses)
     } catch (error) {
-      this.deps.logger.warn(`Live payment detection could not mark a row: ${(error as Error).message}`)
+      this.deps.logger.debug?.(`Live payment detection could not mark a row: ${(error as Error).message}`)
     }
 
     for (const address of addresses) {
@@ -710,7 +711,7 @@ export class PaymentListener {
       await this.deps.check(addresses, this.tip)
     } catch (error) {
       // The rows stay first in line, so the next sweep reads them.
-      this.deps.logger.warn(`The check of a live payment notice failed: ${(error as Error).message}`)
+      this.deps.logger.debug?.(`The check of a live payment notice failed: ${(error as Error).message}`)
     } finally {
       this.checking = false
       this.arm_()

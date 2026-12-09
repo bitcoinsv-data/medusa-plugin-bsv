@@ -5,20 +5,28 @@ import { Hash, P2PKH, Utils } from "@bsv/sdk"
 
 const MAINNET_PUBLIC = "0488b21e"
 const MAINNET_PRIVATE = "0488ade4"
-const TESTNET_VERSIONS = ["043587cf", "04358394"]
+const TESTNET_PUBLIC = "043587cf"
+const TESTNET_PRIVATE = "04358394"
 
-/** BIP44 account level: m / purpose' / coin_type' / account'. */
-const ACCOUNT_DEPTH = 3
+/** Address version bytes of pay-to-public-key-hash on the live and the test network. */
+const MAINNET_ADDRESS = "00"
+const TESTNET_ADDRESS = "6f"
 
-/** Wallets stop scanning after this many unused addresses in a row. */
-export const GAP_LIMIT = 20
+/** The BSV network a key belongs to: `xpub` runs live, `tpub` runs on the test network. */
+export type BsvNetwork = "main" | "test"
 
 /** Raised for a key that cannot be used. The message never repeats the key. */
 export class XpubError extends Error {}
 
+function invalidWallet(reason: string): never {
+  throw new XpubError(`Invalid wallet format: ${reason}`)
+}
+
 export interface ParsedXpub {
   /** SHA-256 of the 78-byte serialization: names this account without revealing it. */
   id: string
+  /** The key decides: a `tpub` is the test network, an `xpub` is live. */
+  network: BsvNetwork
   account: HD
   /** The external chain of the account, M/0. */
   external: HD
@@ -32,12 +40,13 @@ export interface DerivedAddress {
 }
 
 /**
- * Checks an account extended public key and prepares it for derivation.
- * The checks follow the serialization rules and test vectors of BIP32.
+ * Checks an extended public key, at any depth, and prepares it for
+ * derivation. The checks follow the serialization rules and test vectors of
+ * BIP32. A private key is refused.
  */
 export function parseXpub(value: unknown): ParsedXpub {
   if (typeof value !== "string" || !value.trim()) {
-    throw new XpubError("An extended public key (xpub) is required.")
+    invalidWallet("an extended public key is required")
   }
 
   const text = value.trim()
@@ -49,59 +58,50 @@ export function parseXpub(value: unknown): ParsedXpub {
       data: string
     }
   } catch {
-    throw new XpubError(
-      "The extended public key is not valid: the checksum or the encoding is wrong."
-    )
+    invalidWallet("the checksum or the encoding is wrong")
   }
 
   const version = String(decoded.prefix).toLowerCase()
 
-  if (version === MAINNET_PRIVATE) {
-    throw new XpubError("Paste the extended public key, not the private key.")
+  if (version === MAINNET_PRIVATE || version === TESTNET_PRIVATE) {
+    invalidWallet("this is a private key, paste the extended public key")
   }
 
-  if (TESTNET_VERSIONS.includes(version)) {
-    throw new XpubError(
-      "This is a test network key. Paste the extended public key of a mainnet wallet account."
-    )
+  if (
+    (version !== MAINNET_PUBLIC && version !== TESTNET_PUBLIC) ||
+    decoded.data.length !== 74 * 2
+  ) {
+    invalidWallet("it is not a public key of 78 bytes")
   }
 
-  if (version !== MAINNET_PUBLIC || decoded.data.length !== 74 * 2) {
-    throw new XpubError(
-      "The extended public key is not valid: it is not a mainnet public key of 78 bytes."
-    )
-  }
-
+  const network: BsvNetwork = version === TESTNET_PUBLIC ? "test" : "main"
   let account: HD
 
   try {
-    account = HD.fromString(text)
+    // The key library reads the live network's version bytes only: the
+    // account is loaded with them, and the network is kept here.
+    account = HD.fromString(
+      Utils.toBase58Check(Utils.toArray(decoded.data, "hex"), Utils.toArray(MAINNET_PUBLIC, "hex"))
+    )
 
     if (account.isPrivate() || !account.pubKey.validate()) {
       throw new Error("invalid")
     }
   } catch {
-    throw new XpubError(
-      "The extended public key is not valid: its public key or its depth data is wrong."
-    )
-  }
-
-  if (account.depth !== ACCOUNT_DEPTH) {
-    throw new XpubError(
-      `Paste the extended public key of a wallet account (depth ${ACCOUNT_DEPTH}). This key has depth ${account.depth}.`
-    )
+    invalidWallet("its public key or its depth data is wrong")
   }
 
   return {
-    id: Utils.toHex(Hash.sha256(account.toBinary())),
+    id: Utils.toHex(Hash.sha256(Utils.toArray(`${version}${decoded.data}`, "hex"))),
+    network,
     account,
     external: account.deriveChild(0),
   }
 }
 
 /**
- * Receive address `index` of the account: M / 0 / index, as a mainnet
- * pay-to-public-key-hash address (BIP44 external chain, public derivation).
+ * Receive address `index` of the account: M / 0 / index, as a pay-to-public-key-hash
+ * address of the key's network (public derivation).
  */
 export function deriveAddress(parsed: ParsedXpub, index: number): DerivedAddress {
   if (!Number.isInteger(index) || index < 0 || index >= 0x80000000) {
@@ -109,18 +109,18 @@ export function deriveAddress(parsed: ParsedXpub, index: number): DerivedAddress
   }
 
   const child = parsed.external.deriveChild(index)
-  const address = child.pubKey.toAddress("mainnet")
+  const address = child.pubKey.toAddress(parsed.network === "test" ? "testnet" : "mainnet")
 
   return { index, address, script: scriptForAddress(address) }
 }
 
 /**
- * Hex of the bare pay-to-public-key-hash script of a mainnet address.
- * Throws for anything that is not a mainnet P2PKH address with a good checksum.
+ * Hex of the bare pay-to-public-key-hash script of an address.
+ * Throws for anything that is not a P2PKH address with a good checksum.
  */
 export function scriptForAddress(address: string): string {
-  if (!isMainnetP2pkhAddress(address)) {
-    throw new XpubError("The address is not a mainnet P2PKH address.")
+  if (!isP2pkhAddress(address)) {
+    throw new XpubError("The address is not a P2PKH address.")
   }
 
   return new P2PKH().lock(address).toHex()
@@ -136,7 +136,8 @@ export function scripthashForAddress(address: string): string {
   return createHash("sha256").update(script).digest().reverse().toString("hex")
 }
 
-export function isMainnetP2pkhAddress(address: unknown): address is string {
+/** A pay-to-public-key-hash address of the live or the test network, with a good checksum. */
+export function isP2pkhAddress(address: unknown): address is string {
   if (typeof address !== "string" || address.length < 26 || address.length > 35) {
     return false
   }
@@ -147,7 +148,7 @@ export function isMainnetP2pkhAddress(address: unknown): address is string {
       data: string
     }
 
-    return prefix === "00" && data.length === 40
+    return (prefix === MAINNET_ADDRESS || prefix === TESTNET_ADDRESS) && data.length === 40
   } catch {
     return false
   }

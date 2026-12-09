@@ -28,11 +28,19 @@ export function fiatDecimals(currencyCode: string): number {
   return THREE_DECIMAL_CURRENCIES.has(code) ? 3 : 2
 }
 
-/** A payment first seen later than this after its quote ended is re-quoted first. */
+/** A new address is read at the fast pace until this long after its quote ended, so a payment the services list late is still read promptly. */
 export const LATE_GRACE_MS = 60_000
 
 export function roundFiat(amount: number, currencyCode = "usd"): number {
   return Number(amount.toFixed(fiatDecimals(currencyCode)))
+}
+
+/**
+ * The window row that holds the chain tip last read for a wallet key. Each
+ * key has its own, so a test network key and a live key never share a height.
+ */
+export function tipWindowId(xpubId: string): string {
+  return `tip:${xpubId}`
 }
 
 /** Confirmations of an output: 0 in the mempool, otherwise tip - height + 1. */

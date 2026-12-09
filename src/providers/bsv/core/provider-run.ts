@@ -10,7 +10,7 @@ import { ChainReader } from "../utils/chain/reader"
 import { RateClient } from "../utils/rates"
 import { parseXpub } from "../utils/xpub"
 import { PaymentChecker } from "./checker"
-import { electrumFor, settingsFor } from "./settings"
+import { electrumFor, networkFor, settingsFor } from "./settings"
 
 /** The lease outlives a run by a margin; a run that dies frees it by expiring. */
 export const CHECK_LEASE_MS = 60_000
@@ -23,6 +23,7 @@ export interface Logger {
   info(message: string): void
   warn(message: string): void
   error(message: string): void
+  debug?(message: string): void
 }
 
 /** One provider as the job and the live line see it. */
@@ -53,6 +54,7 @@ export function sharedParts(provider: ProviderSetup, store: BsvStore, logger: Lo
     parts = {
       reader: new ChainReader({
         providers: provider.options.chainProviders,
+        network: networkFor(provider.options),
         electrum: electrumFor(provider.options),
         electrumShared: () => links.get(provider.hookName),
         store,
@@ -97,7 +99,6 @@ export function checkerFor(
       xpubId: xpub.id,
       store,
       reader: parts.reader,
-      rates: parts.rates,
       settings: settingsFor(provider.options),
       logger,
       // Delayed like Medusa's own webhook endpoint, to avoid racing the

@@ -154,8 +154,9 @@ describe("bsv-check-payments job", () => {
   it("makes sure the live line is held before it takes the check lease, for each provider with it on", async () => {
     const { container } = containerWith(
       paymentModule([
-        { resolve: "x/medusa-plugin-bsv/providers/bsv", id: "live", options: { xpub: XPUB } },
+        { resolve: "x/medusa-plugin-bsv/providers/bsv", id: "live", options: { xpub: XPUB, electrum: {} } },
         { resolve: "x/medusa-plugin-bsv/providers/bsv", id: "off", options: { xpub: XPUB, electrum: false } },
+        { resolve: "x/medusa-plugin-bsv/providers/bsv", id: "default", options: { xpub: XPUB } },
       ])
     )
     const order: string[] = []
@@ -169,12 +170,12 @@ describe("bsv-check-payments job", () => {
     expect(ensureListener).toHaveBeenCalledTimes(1)
     expect((ensureListener as jest.Mock).mock.calls[0][1].hookName).toBe("bsv_live")
     expect(order).toEqual(["listener:free"])
-    expect(PaymentChecker).toHaveBeenCalledTimes(2)
+    expect(PaymentChecker).toHaveBeenCalledTimes(3)
   })
 
   it("goes on with the check when the live line fails to start", async () => {
     const { container, logger } = containerWith(
-      paymentModule([{ resolve: "x/medusa-plugin-bsv/providers/bsv", options: { xpub: XPUB } }])
+      paymentModule([{ resolve: "x/medusa-plugin-bsv/providers/bsv", options: { xpub: XPUB, electrum: {} } }])
     )
 
     ;(ensureListener as jest.Mock).mockRejectedValue(new Error("no route to host"))

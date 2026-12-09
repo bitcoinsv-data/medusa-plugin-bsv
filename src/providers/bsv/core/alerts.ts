@@ -16,8 +16,6 @@ export type AlertKind =
   | "order_not_placed"
   /** Money arrived on an address already settled or canceled. */
   | "late_payment"
-  /** More than the order total was paid. */
-  | "overpaid"
 
 export interface Alert {
   kind: AlertKind
@@ -26,8 +24,10 @@ export interface Alert {
   txid: string | null
   /** The payment session id, to find the cart and the order. */
   session_id?: string | null
-  /** The line for the log and the admin notification. */
+  /** The line for the log. It holds no address and no satoshi count. */
   message: string
+  /** Level of the log line. Defaults to `error`. */
+  level?: "warn" | "error"
 }
 
 interface Logger {
@@ -40,7 +40,7 @@ export interface AlertContext {
   provider: string
   store: BsvStore
   logger: Logger
-  /** The container that resolves the event bus and the notification module. Defaults to the one the process has seen. */
+  /** The container that resolves the event bus. Defaults to the one the process has seen. */
   app?: () => AppContainer | undefined
 }
 
@@ -50,22 +50,22 @@ export function alertKey(alert: Pick<Alert, "kind" | "address" | "txid">): strin
 }
 
 /**
- * Tells the merchant about an unusual payment: a line in the log, an event
- * `bsv.payment.attention` on Medusa's event bus, and a notification in the
- * admin feed when the Notification Module and a feed provider are there.
- * Raised once per payment and kind (claimed in the database, so a restart
- * does not repeat it) once a container is there to deliver it. Returns false
- * when it was raised before. It never
- * throws: the payment check must go on when an alert cannot be delivered.
+ * Tells the merchant about an unusual payment: a line in the log and an event
+ * `bsv.payment.attention` on Medusa's event bus, for code that wants to react
+ * to it. Raised once per payment and kind (claimed in the database, so a
+ * restart does not repeat it) once a container is there to deliver it. Returns
+ * false when it was raised before. It never throws: the payment check must go
+ * on when an alert cannot be delivered.
  */
 export async function raiseAlert(context: AlertContext, alert: Alert): Promise<boolean> {
   const { store, logger } = context
   const app = (context.app ?? appContainer)()
+  const log = (message: string) => (alert.level === "warn" ? logger.warn(message) : logger.error(message))
 
   // Without a container nothing but the log can go out. The alert is not
   // claimed then, so the next time this payment comes up it is raised in full.
   if (!app) {
-    logger.error(alert.message)
+    log(alert.message)
 
     return true
   }
@@ -78,7 +78,7 @@ export async function raiseAlert(context: AlertContext, alert: Alert): Promise<b
     logger.error(`Could not record a BSV payment alert: ${(error as Error).message}`)
   }
 
-  logger.error(alert.message)
+  log(alert.message)
 
   const { cart_id, order_id } = await lookUp(app, alert.session_id)
 
@@ -103,36 +103,7 @@ export async function raiseAlert(context: AlertContext, alert: Alert): Promise<b
     logger.warn(`Could not send the ${ALERT_EVENT} event: ${(error as Error).message}`)
   }
 
-  await notify(app, alert, order_id, logger)
-
   return true
-}
-
-/** The admin feed. A store without the Notification Module or a feed provider just goes without it. */
-async function notify(
-  app: AppContainer,
-  alert: Alert,
-  orderId: string | null,
-  logger: Logger
-): Promise<void> {
-  try {
-    const notifications = app.resolve(Modules.NOTIFICATION) as {
-      createNotifications(input: Record<string, unknown>): Promise<unknown>
-    }
-
-    await notifications.createNotifications({
-      to: "",
-      channel: "feed",
-      template: "admin-ui",
-      data: { title: "BSV payment needs attention", description: alert.message },
-      trigger_type: ALERT_EVENT,
-      resource_id: orderId ?? undefined,
-      resource_type: orderId ? "order" : undefined,
-    })
-  } catch (error) {
-    // Not configured, or no provider for the feed channel: the log and the event still went out.
-    logger.warn(`The BSV payment alert was not added to the admin feed: ${(error as Error).message}`)
-  }
 }
 
 /** The cart and the order of a payment session, when they can be found. */

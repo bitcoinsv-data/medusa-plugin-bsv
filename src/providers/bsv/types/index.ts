@@ -9,7 +9,7 @@ export type RestChainProviderName = "whatsonchain" | "bananablocks" | "bitails"
  * the `electrum` option and is never listed in `chainProviders`.
  */
 export type ChainProviderName = RestChainProviderName | "electrumr"
-export type PriceProviderName = "bananablocks" | "whatsonchain"
+export type PriceProviderName = "coingecko" | "bananablocks" | "whatsonchain"
 
 /**
  * Request limits of one data service. A merchant with a paid key can raise
@@ -61,20 +61,21 @@ export interface ElectrumOptions {
  */
 export interface BsvOptions {
   /**
-   * Extended public key (xpub) of one wallet account that only this store
-   * uses. Every payment gets its own address derived from it. It never leaves
-   * the server and is never stored in a payment session.
+   * Extended public key of one wallet account that only this store uses, at
+   * any depth. A `tpub...` key runs the shop on the BSV test network and an
+   * `xpub...` key runs it live. Every payment gets its own address derived
+   * from it. It never leaves the server and is never stored in a payment
+   * session.
    */
   xpub: string
 
   /**
-   * Number of block confirmations an output needs before the payment is taken
-   * as settled. Capture also needs two different data services to agree that
-   * the payment is in the same block.
+   * Confirmations needed before an order is paid. `1` takes about 10 min, `2`
+   * about 20 min. `0` risks double-spends.
    *
    * @defaultValue 2
    */
-  confirmations?: 1 | 2
+  confirmations?: 0 | 1 | 2
 
   /**
    * How long the quoted BSV amount stays valid, in seconds. Clamped to
@@ -86,8 +87,7 @@ export interface BsvOptions {
 
   /**
    * Percent of the expected amount that may be missing and still count as
-   * paid, from 0 to 100. `1` allows a 1 % shortfall. Same meaning as the
-   * BTCPay Server `paymentTolerance` setting.
+   * paid, from 0 to 100. `1` allows a 1 % shortfall.
    *
    * @defaultValue 0
    */
@@ -95,11 +95,10 @@ export interface BsvOptions {
 
   /**
    * Fraction of the expected amount that may be missing and still count as
-   * paid. `0.01` allows a 1 % shortfall. Setting it together with
-   * `paymentTolerance` is an error.
+   * paid. `0.01` allows a 1 % shortfall. When both are set,
+   * `paymentTolerance` wins.
    *
-   * @deprecated Use `paymentTolerance`, in percent. It is removed in 2.0.0.
-   * @defaultValue 0
+   * @deprecated Use `paymentTolerance` instead.
    */
   underpaymentTolerance?: number
 
@@ -107,7 +106,7 @@ export interface BsvOptions {
    * Fraction of the expected amount that may be received in excess before the
    * payment is flagged as overpaid. With `0`, any excess is flagged.
    *
-   * @defaultValue 0
+   * @defaultValue 0.05
    */
   overpaymentTolerance?: number
 
@@ -120,20 +119,19 @@ export interface BsvOptions {
   chainProviders?: (RestChainProviderName | ChainProviderConfig)[]
 
   /**
-   * The live line to an ElectrumR server over a secure WebSocket. In the
-   * process that holds the live line, while its link is up, it is read first
-   * when a payment is checked before capture, and it can be one of the two
-   * services that must agree. `false` turns it off. Only `wss://` addresses
-   * are accepted (`ws://` only on the loopback address, for tests).
-   *
-   * @defaultValue { servers: ["wss://sv2.satoshi.io:50004"], maxSubscriptions: 1000 }
+   * A live link to an ElectrumR server, so orders appear within seconds.
+   * Off by default: `electrum: {}` turns it on with
+   * `wss://sv2.satoshi.io:50004`. If you omit it, payments are found by the
+   * 15 second job. Only `wss://` addresses are accepted (`ws://` only on the
+   * loopback address, for tests). On the test network the link stays off
+   * unless `servers` names a test network server.
    */
   electrum?: false | ElectrumOptions
 
   /**
    * Price sources, in the order they are tried.
    *
-   * @defaultValue ["bananablocks", "whatsonchain"]
+   * @defaultValue ["coingecko", "bananablocks"]
    */
   priceProviders?: (PriceProviderName | PriceProviderConfig)[]
 
@@ -181,12 +179,38 @@ export interface BsvPayment {
   paid_fiat: number
   /** Transaction id of the first counted output, once one has been seen. */
   txid: string | null
-  canceled?: boolean
-  outputs?: BsvOutputRef[]
-  late_outputs?: BsvOutputRef[]
-  rejected_outputs?: BsvOutputRef[]
+}
+
+/**
+ * One address of a payment session as the order page in Admin sees it, with
+ * the lists that are not part of the session data a storefront reads.
+ */
+export interface BsvAdminPayment extends BsvPayment {
+  canceled: boolean
   /** True while a captured payment's transaction is no longer found on the chain. */
-  invalid?: boolean
+  invalid: boolean
+  /** The outputs counted towards this address. */
+  outputs: BsvOutputRef[]
+  /** Money that arrived after the address was settled or canceled. */
+  late_outputs: BsvOutputRef[]
+}
+
+/**
+ * One BSV payment session of an order, as `GET /admin/bsv/orders/:id` returns
+ * it.
+ */
+export interface BsvAdminSession {
+  session_id: string
+  fiat_amount: number
+  currency_code: string
+  paid_fiat: number
+  required_confirmations: number
+  underpaid: boolean
+  overpaid: boolean
+  invalid: boolean
+  payments: BsvAdminPayment[]
+  /** Money that arrived after an address was settled or canceled, over all the addresses. */
+  late_outputs: BsvOutputRef[]
 }
 
 /**
@@ -206,7 +230,6 @@ export interface BsvPaymentData extends Record<string, unknown> {
   expected_fiat: number
   expected_satoshis: number
   bsv_price: number
-  price_source?: string
   price_locked_until: number
   payment_status: BsvPaymentStatus
   confirmations: number
@@ -218,8 +241,7 @@ export interface BsvPaymentData extends Record<string, unknown> {
   overpaid?: boolean
   /** True when a captured payment's transaction is no longer found on the chain. */
   invalid?: boolean
-  late_outputs?: BsvOutputRef[]
-  rejected_outputs?: BsvOutputRef[]
+  /** Set to `Powered by CoinGecko` when CoinGecko gave a price of this session. */
   credits?: string[]
 
   captured_at?: number | null

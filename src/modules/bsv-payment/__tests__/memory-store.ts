@@ -4,7 +4,6 @@ import {
   AddressRow,
   BsvStore,
   OutputRow,
-  SkippedRow,
   UpdateGuard,
   WindowRow,
 } from "../store"
@@ -14,7 +13,6 @@ export class MemoryStore implements BsvStore {
   counters = new Map<string, number>()
   addresses = new Map<string, AddressRow>()
   outputs = new Map<string, OutputRow>()
-  skipped = new Map<string, SkippedRow>()
   windows = new Map<string, WindowRow>()
 
   async allocateIndex(xpubId: string) {
@@ -207,40 +205,6 @@ export class MemoryStore implements BsvStore {
         row.next_check_at = 0
       }
     }
-  }
-
-  async recordSkipped(rows: SkippedRow[]) {
-    for (const row of rows) {
-      if (!this.skipped.has(row.id)) {
-        this.skipped.set(row.id, { ...row })
-      }
-    }
-  }
-
-  async lastUsedBelow(xpubId: string, index: number) {
-    const paid = new Set([...this.outputs.values()].map((output) => output.address))
-    const used = [
-      ...[...this.addresses.values()]
-        .filter((row) => row.xpub_id === xpubId && paid.has(row.id))
-        .map((row) => row.derivation_index),
-      ...[...this.skipped.values()]
-        .filter((row) => row.xpub_id === xpubId && !this.addresses.has(row.id))
-        .map((row) => row.derivation_index),
-    ].filter((i) => i < index)
-
-    return used.length ? Math.max(...used) : null
-  }
-
-  async claimGapWarning(xpubId: string, from: number) {
-    const id = `gap:${xpubId}:${from}`
-
-    if (this.windows.has(id)) {
-      return false
-    }
-
-    this.windows.set(id, { id, used: 0, until: null, value: null })
-
-    return true
   }
 
   async claimAlert(key: string) {

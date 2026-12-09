@@ -37,20 +37,19 @@ export const buildRates = (price = BSV_PRICE) => ({
 /**
  * A stand-in for the reader's issuance check. `used` says what the services'
  * transaction history shows for an address (undefined: no service could
- * answer); it gets the services left out, for a second opinion. Like the
- * reader, it stops at the first address with no history.
+ * answer). Like the reader, it stops at the first address with no history.
  */
 export const buildReader = (
-  used: (address: string, notFrom: string[]) => boolean | undefined = () => false,
+  used: (address: string) => boolean | undefined = () => false,
   operator = "whatsonchain"
 ) => ({
   addressHistory: jest
     .fn()
-    .mockImplementation(async (addresses: string[], options: { notFrom?: string[] } = {}) => {
+    .mockImplementation(async (addresses: string[]) => {
       const answers = new Map<string, { used: boolean; operator: string }>()
 
       for (const address of addresses) {
-        const answer = used(address, options.notFrom ?? [])
+        const answer = used(address)
 
         if (answer !== undefined) {
           answers.set(address, { used: answer, operator })

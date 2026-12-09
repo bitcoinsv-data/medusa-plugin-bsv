@@ -352,34 +352,3 @@ describe("issuance check with Bitails when a later call fails", () => {
     await expect(client.history([A2, A1])).rejects.toMatchObject({ status: 429 })
   })
 })
-
-describe("second opinion", () => {
-  it("leaves out the services named, and asks the others", async () => {
-    const { fetch, calls } = mockFetch({
-      [`${WOC}/addresses/history/all`]: bulk(listed),
-      [`${BB}/bsv/main/addresses/history/all`]: bulk(empty),
-    })
-    const { reader: r } = reader({ providers: [...all3], fetch })
-
-    const result = await r.addressHistory([A1], { notFrom: ["whatsonchain"] })
-
-    expect(result.get(A1)).toEqual({ used: false, operator: "bananablocks" })
-    expect(calls.some((call) => call.url.startsWith(WOC))).toBe(false)
-  })
-
-  it("leaves out a service on the same endpoint as one named: it is the same operator", async () => {
-    const { fetch, calls } = mockFetch({
-      [`${BB}/bsv/main/addresses/history/all`]: bulk(listed),
-      [`${BITAILS}/address/${A1}/history`]: () => ({ body: [{ address: A1, histories: [] }] }),
-    })
-    const { reader: r } = reader({
-      providers: [{ name: "whatsonchain", baseUrl: `${BB}/bsv/main` }, all3[1], all3[2]],
-      fetch,
-    })
-
-    const result = await r.addressHistory([A1], { notFrom: ["bananablocks"] })
-
-    expect(result.get(A1)).toEqual({ used: false, operator: "bitails" })
-    expect(calls.map((call) => call.url)).toEqual([`${BITAILS}/address/${A1}/history?limit=1`])
-  })
-})

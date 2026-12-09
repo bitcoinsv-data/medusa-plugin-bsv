@@ -13,7 +13,12 @@ import {
   processPaymentWorkflowId,
 } from "@medusajs/medusa/core-flows"
 
-import { bindContainer, sharedStore } from "../providers/bsv/core/runtime"
+import {
+  bindContainer,
+  clearPlaceFailure,
+  recordPlaceFailure,
+  sharedStore,
+} from "../providers/bsv/core/runtime"
 
 /** Emitted by the plugin's check job instead of Medusa's webhook event. */
 export const BSV_PAYMENT_EVENT = "bsv.payment_observed"
@@ -32,7 +37,6 @@ export default async function bsvPaymentObservedHandler({
   bindContainer(container as never)
 
   const paymentModule = container.resolve<IPaymentModuleService>(Modules.PAYMENT)
-  const workflowEngine = container.resolve(Modules.WORKFLOW_ENGINE)
   const address = (event.data?.payload?.data as { address?: string } | undefined)
     ?.address
   // What had been observed when we started: anything newer stays unapplied.
@@ -42,6 +46,38 @@ export default async function bsvPaymentObservedHandler({
   const processed = await paymentModule.getWebhookActionAndData(event.data)
   const sessionId = processed.data?.session_id
 
+  try {
+    await placeOrder(container, processed, sessionId)
+  } catch (error) {
+    // The reason is kept for the line that says an order was not placed.
+    if (address) {
+      recordPlaceFailure(address, error)
+    }
+
+    throw error
+  }
+
+  if (address) {
+    clearPlaceFailure(address)
+  }
+
+  if (address && observed !== undefined && sessionId) {
+    const row = await store!.getAddress(address)
+
+    if (row && observed > row.applied_seq) {
+      await store!.updateAddress(address, { applied_seq: observed })
+    }
+  }
+}
+
+/** What Medusa does for the payment: place the order, or capture the payment. */
+async function placeOrder(
+  container: SubscriberArgs["container"],
+  processed: Awaited<ReturnType<IPaymentModuleService["getWebhookActionAndData"]>>,
+  sessionId: string | undefined
+): Promise<void> {
+  const workflowEngine = container.resolve(Modules.WORKFLOW_ENGINE)
+
   if (sessionId) {
     switch (processed.action) {
       case PaymentActions.SUCCESSFUL:
@@ -49,6 +85,15 @@ export default async function bsvPaymentObservedHandler({
         // workflow again would only send `payment.captured` a second time (for
         // example when a payment turns invalid, or is cleared) and hold the cart lock.
         if (await alreadyCaptured(container, sessionId)) {
+          // The cart may still have no order when Medusa refused it the first time.
+          const openCart = await findOpenCart(container, sessionId)
+
+          if (openCart) {
+            await workflowEngine.run(completeCartWorkflowId, {
+              input: { id: openCart },
+            })
+          }
+
           break
         }
 
@@ -69,14 +114,6 @@ export default async function bsvPaymentObservedHandler({
       }
       default:
         break
-    }
-  }
-
-  if (address && observed !== undefined && sessionId) {
-    const row = await store!.getAddress(address)
-
-    if (row && observed > row.applied_seq) {
-      await store!.updateAddress(address, { applied_seq: observed })
     }
   }
 }

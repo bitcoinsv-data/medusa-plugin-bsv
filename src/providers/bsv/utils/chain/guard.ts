@@ -1,5 +1,5 @@
 import { BsvStore } from "../../../../modules/bsv-payment/store"
-import { ChainProviderName, ProviderLimits } from "../../types"
+import { ChainProviderName, PriceProviderName, ProviderLimits } from "../../types"
 import { ChainError, ClientHooks } from "./types"
 
 interface Window {
@@ -18,7 +18,9 @@ export interface GuardDeps {
 }
 
 /** A free account's documented allowance, less a margin where one is advised. */
-export const DEFAULT_LIMITS: Record<ChainProviderName, ProviderLimits> = {
+export const DEFAULT_LIMITS: Record<ChainProviderName | PriceProviderName, ProviderLimits> = {
+  // No allowance is documented for the keyless price route; a rate is read once a minute per currency
+  coingecko: {},
   // 1 request per second (WhatsOnChain, Rate Limits)
   whatsonchain: { perSecond: 1 },
   // 240 requests per minute per IP, two thirds used so a server out for maintenance cannot refuse us
@@ -30,7 +32,8 @@ export const DEFAULT_LIMITS: Record<ChainProviderName, ProviderLimits> = {
   electrumr: { perMinute: 40 },
 }
 
-const SHORT: Record<ChainProviderName, string> = {
+const SHORT: Record<ChainProviderName | PriceProviderName, string> = {
+  coingecko: "cg",
   whatsonchain: "woc",
   bananablocks: "bb",
   bitails: "bitails",
@@ -45,7 +48,7 @@ export class ServiceGuard {
   private readonly windows: Window[]
 
   constructor(
-    readonly name: ChainProviderName,
+    readonly name: ChainProviderName | PriceProviderName,
     limits: ProviderLimits | undefined,
     private readonly deps: GuardDeps
   ) {

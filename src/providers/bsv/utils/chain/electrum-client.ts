@@ -61,7 +61,7 @@ export interface ElectrumClientOptions {
   backoffMinMs?: number
   backoffMaxMs?: number
   random?: () => number
-  logger?: { warn(message: string): void }
+  logger?: { warn(message: string): void; debug?(message: string): void }
 }
 
 interface Pending {
@@ -517,7 +517,7 @@ export class ElectrumClient extends EventEmitter {
         try {
           listener(...params)
         } catch (error) {
-          this.options.logger?.warn(`A listener of ${item.method} failed: ${(error as Error).message}`)
+          this.options.logger?.debug?.(`A listener of ${item.method} failed: ${(error as Error).message}`)
         }
       }
     }
@@ -531,7 +531,7 @@ export class ElectrumClient extends EventEmitter {
       this.ask("server.ping", [], this.pingTimeoutMs).catch((error: Error) => {
         // An error answer is still an answer. Silence is a dead link.
         if (error instanceof ElectrumError && error.kind !== "server" && this.ws === ws && ws) {
-          this.options.logger?.warn("The ElectrumR link did not answer a ping and was closed.")
+          this.options.logger?.debug?.("The ElectrumR link did not answer a ping and was closed.")
           this.lost(ws, true)
         }
       })

@@ -20,16 +20,7 @@ interface GateDetail {
   unlisted: Set<string>
 }
 
-export type GateVerdict =
-  | ({ ok: true } & GateDetail)
-  | ({
-      ok: false
-      reason: string
-      /** True when the only problem is outputs too few operators list, as opposed to a disagreement. */
-      waiting: boolean
-      /** True when the reason is that services which answered no longer list a transaction. */
-      gone: boolean
-    } & GateDetail)
+export type GateVerdict = { ok: boolean } & GateDetail
 
 const REQUIRED_OPERATORS = 2
 
@@ -39,7 +30,8 @@ const REQUIRED_OPERATORS = 2
  * amount, the same block height (and the same block hash when they give one),
  * and each has at least the required confirmations of its own. A single
  * answer, an answer that is a copy of another operator's, or any
- * disagreement means no capture.
+ * disagreement means no capture. With 0 confirmations a payment still in the
+ * mempool passes once two operators list it with our script and amount.
  *
  * `heights` holds, per output id, the height two or more operators agree on,
  * whether or not the rest of the verdict passes, so a reorg before capture is
@@ -52,17 +44,13 @@ export function captureVerdict(
   outputs: GateOutput[],
   facts: Map<string, OperatorFact[]>,
   script: string,
-  settings: { confirmations: number },
-  /** Per transaction, how many operators answered without listing it. */
-  silent: Map<string, number> = new Map()
+  settings: { confirmations: number }
 ): GateVerdict {
   const heights = new Map<string, number>()
   const unconfirmed = new Set<string>()
   const passed = new Set<string>()
   const unlisted = new Set<string>()
-  let disagreement: string | undefined
-  let gone: string | undefined
-  let missing: string | undefined
+  let blocked = false
 
   for (const output of outputs) {
     // One vote per operator: a repeated name is the same opinion twice.
@@ -95,67 +83,39 @@ export function captureVerdict(
     }
 
     if (answers.length < REQUIRED_OPERATORS) {
-      const other = answers.find((answer) => !lists(answer))
-
-      if (other) {
-        disagreement ??= `${other.operator} does not list ${output.id} as ${output.satoshis} satoshis to our address`
+      if (answers.some((answer) => !lists(answer))) {
+        blocked = true
       } else {
         unlisted.add(output.id)
-
-        if ((silent.get(output.txid) ?? 0) > 0) {
-          gone ??= `the data services no longer list transaction ${output.txid} (${answers.length} still ${answers.length === 1 ? "does" : "do"}, two are needed)`
-        } else {
-          missing ??= `${output.id} was read by ${answers.length} data service${answers.length === 1 ? "" : "s"}, two are needed`
-        }
       }
 
       continue
     }
 
-    let problem: string | undefined
-
-    for (const { operator, fact } of answers) {
-      const match = fact.vouts.find((vout) => vout.n === output.vout)
-
-      if (!match || match.script !== script || match.satoshis !== output.satoshis) {
-        problem = `${operator} does not list ${output.id} as ${output.satoshis} satoshis to our address`
-        break
-      }
-
-      if (fact.height === null) {
-        problem = `${operator} has ${output.id} unconfirmed`
-        break
-      }
-
-      if (fact.confirmations === undefined || fact.confirmations < settings.confirmations) {
-        problem = `${operator} counts ${fact.confirmations ?? 0} confirmations for ${output.id}`
-        break
-      }
-    }
-
-    if (!problem && agreed === undefined) {
-      problem = `the data services do not agree on the block of ${output.id}`
-    }
+    // With 0 confirmations the payment may still be in the mempool.
+    const mempool = settings.confirmations === 0
+    const blocks = new Set(
+      answers.map((answer) => answer.fact.height).filter((height) => height !== null)
+    )
+    const problem =
+      answers.some((answer) => !lists(answer)) ||
+      (mempool
+        ? blocks.size > 1
+        : answers.some(
+            (answer) =>
+              answer.fact.height === null ||
+              answer.fact.confirmations === undefined ||
+              answer.fact.confirmations < settings.confirmations
+          ) || agreed === undefined)
 
     if (problem) {
-      disagreement ??= problem
+      blocked = true
     } else {
       passed.add(output.id)
     }
   }
 
-  const detail = { heights, unconfirmed, passed, unlisted }
-  const reason = disagreement ?? gone ?? missing
-
-  return reason
-    ? {
-        ok: false,
-        reason,
-        waiting: disagreement === undefined,
-        gone: disagreement === undefined && gone !== undefined,
-        ...detail,
-      }
-    : { ok: true, ...detail }
+  return { ok: !blocked && !unlisted.size, heights, unconfirmed, passed, unlisted }
 }
 
 /** The block height every answer gives, when there are two operators and they agree. */

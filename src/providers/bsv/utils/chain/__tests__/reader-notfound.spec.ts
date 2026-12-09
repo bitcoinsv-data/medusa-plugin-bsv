@@ -72,7 +72,7 @@ describe("only an explicit not-found answer counts as not found", () => {
   })
 })
 
-describe("ElectrumR and not found", () => {
+describe("ElectrumR is not read for transactions", () => {
   let server: MockElectrum
   const readers: ChainReader[] = []
 
@@ -102,24 +102,10 @@ describe("ElectrumR and not found", () => {
     return made.reader
   }
 
-  it("counts its \"No such mempool or blockchain transaction\" answer", async () => {
+  it("is left alone by every read of transactions, which keep to the REST services", async () => {
     const result = await make().confirmTransactions([txid])
-
-    expect(result.notFound!.get(txid)).toBe(2)
-  })
-
-  it("is left alone by the follow-up reads of settled payments, which keep to the REST services", async () => {
-    const result = await make().confirmTransactions([txid], { withoutElectrum: true })
 
     expect(server.requests.some((request) => request.method === "blockchain.transaction.get")).toBe(false)
-    expect(result.notFound!.get(txid)).toBe(1)
-  })
-
-  it("does not count a busy error", async () => {
-    server.fail.set("blockchain.transaction.get", { code: 2, message: "daemon error: busy" })
-
-    const result = await make().confirmTransactions([txid])
-
     expect(result.notFound!.get(txid)).toBe(1)
   })
 })

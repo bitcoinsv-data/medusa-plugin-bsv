@@ -4,15 +4,21 @@ import {
   BsvStore,
   OutputRow,
 } from "../../../modules/bsv-payment/store"
-import { fiatToSatoshis, scriptForAddress } from "../utils"
-import { isOverpaid, minimumAcceptedSatoshis } from "../utils/amounts"
+import { scriptForAddress } from "../utils"
+import { isOverpaid, minimumAcceptedSatoshis, satoshisToBsvString } from "../utils/amounts"
 import { ChainReader, OperatorFact } from "../utils/chain/reader"
 import { ObservedOutput } from "../utils/chain/types"
-import { RateClient } from "../utils/rates"
 import { alertKey, raiseAlert } from "./alerts"
 import { captureVerdict } from "./gate"
-import { confirmedOutputs, inProgressPatch, judgeRow, kindFor, LATE_GRACE_MS } from "./ledger"
-import { AppContainer } from "./runtime"
+import {
+  confirmedOutputs,
+  inProgressPatch,
+  judgeRow,
+  kindFor,
+  LATE_GRACE_MS,
+  tipWindowId,
+} from "./ledger"
+import { AppContainer, placeFailure } from "./runtime"
 import { Settings } from "./settings"
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -28,8 +34,7 @@ const MAX_DUE = 400
 const MAX_EMIT = 100
 /**
  * A captured payment is read by transaction id until it has this many
- * confirmations (BitPay credits a merchant after six whatever the speed
- * setting), every two minutes, at most this many rows per run, all in one batched read.
+ * confirmations, every two minutes, at most this many rows per run, all in one batched read.
  */
 export const WATCH_CONFIRMATIONS = 6
 export const WATCH_EVERY_MS = 2 * 60 * 1000
@@ -38,6 +43,18 @@ const MAX_WATCH = 20
 const MISSING_READS = 3
 /** Data services that must answer "not found" before a read counts as missing. */
 const MISSING_SERVICES = 2
+
+/** The payment session id of an address, for the lines the merchant reads. */
+function sessionOf(row: AddressRow): string {
+  return row.session_id ?? row.idempotency_key ?? ""
+}
+
+/** Why Medusa would not place the order of an address, as the last attempt of this process reported it. */
+function reasonFor(address: string): string {
+  const reason = placeFailure(address)
+
+  return reason ? ` (${reason})` : ""
+}
 
 interface Logger {
   info(message: string): void
@@ -51,12 +68,11 @@ export interface CheckerDeps {
   xpubId: string
   store: BsvStore
   reader: ChainReader
-  rates: RateClient
   settings: Settings
   logger: Logger
   /** Tells Medusa something was seen on an address. */
   emit(provider: string, address: string): Promise<void>
-  /** Where alerts find the event bus and the notification module. Defaults to the container the process has seen. */
+  /** Where alerts find the event bus. Defaults to the container the process has seen. */
   app?: () => AppContainer | undefined
   now?: () => number
 }
@@ -87,8 +103,6 @@ export class PaymentChecker {
   private static readonly gaveUp = new Set<string>()
   /** Set once the watch has failed, so its failure is logged once. */
   private static watchFailed = false
-  /** When each row last logged that its capture waits. */
-  private static readonly waitLogged = new Map<string, number>()
 
   private readonly now: () => number
 
@@ -162,13 +176,13 @@ export class PaymentChecker {
     const fresh = await reader.tip()
 
     if (fresh) {
-      await store.setWindow("tip", { value: `${fresh.height}:${now}` })
+      await store.setWindow(tipWindowId(this.deps.xpubId), { value: `${fresh.height}:${now}` })
 
       return fresh.height
     }
 
     // A tip that is too old only understates the confirmations, which is the safe side.
-    const stored = await store.getWindow("tip")
+    const stored = await store.getWindow(tipWindowId(this.deps.xpubId))
 
     return stored?.value ? Number(stored.value.split(":")[0]) : null
   }
@@ -182,9 +196,8 @@ export class PaymentChecker {
     now: number
   ): Promise<boolean> {
     const { store, settings, logger } = this.deps
-    let row = initial
+    const row = initial
     let changed = false
-    let newCounted = false
     const known = new Map(
       (await store.listOutputs([row.id])).map((output) => [output.id, output])
     )
@@ -217,7 +230,7 @@ export class PaymentChecker {
 
       if (!claim.inserted) {
         if (claim.owner !== row.id) {
-          logger.error(
+          logger.warn(
             `Output ${id} was seen on ${row.id} but is already recorded for ${claim.owner}. It was not counted.`
           )
         }
@@ -227,16 +240,14 @@ export class PaymentChecker {
 
       changed = true
 
-      if (kind === "counted") {
-        newCounted = true
-      } else if (kind === "late") {
+      if (kind === "late") {
         await this.alert_({
           kind: "late_payment",
           address: row.id,
           satoshis: output.satoshis,
           txid: output.txid,
           session_id: row.session_id,
-          message: `A payment of ${output.satoshis} satoshis (${id}) reached ${row.id} after it was settled or canceled. It was recorded for manual reconciliation.`,
+          message: `BSV payment session ${sessionOf(row)}: Paid late, ${satoshisToBsvString(output.satoshis)} BSV (txid ${output.txid}). Review any late or partial payment before deciding whether to fulfill or refund.`,
         })
       } else if (kind === "before_issue") {
         logger.warn(
@@ -246,35 +257,10 @@ export class PaymentChecker {
     }
 
     let outputs = await store.listOutputs([row.id])
-    const hasCounted = outputs.some((output) => output.kind === "counted")
 
-    // A payment that first shows up after its quote ended is valued at a
-    // fresh rate before it is judged, the same rule the storefront's
-    // re-quote applies to an address nobody paid yet.
-    if (
-      row.status === "new" &&
-      hasCounted &&
-      (newCounted || row.requote_pending) &&
-      now > row.price_locked_until + LATE_GRACE_MS
-    ) {
-      const quoted = await this.requote_(row, now)
-
-      if (!quoted) {
-        await store.updateAddress(
-          row.id,
-          { requote_pending: true, last_checked_at: now, next_check_at: now },
-          { notSettled: true }
-        )
-
-        return changed
-      }
-
-      row = quoted
-    } else if (row.requote_pending) {
-      await store.updateAddress(row.id, { requote_pending: false }, { notSettled: true })
-      row = { ...row, requote_pending: false }
-    }
-
+    // A payment that first shows up after its quote ended is judged against
+    // the quote stored on the address: what was sent is worth what it was
+    // quoted at, whatever the rate has done since.
     let patch = judgeRow(row, outputs, tip, settings, now)
 
     if (patch.status === "settled") {
@@ -316,7 +302,6 @@ export class PaymentChecker {
       ...patch,
       last_checked_at: now,
       next_check_at: active ? now : now + IDLE_CHECK_MS,
-      requote_pending: false,
     }
 
     if (settled && !row.settled_at) {
@@ -336,19 +321,14 @@ export class PaymentChecker {
     )
 
     if (written && patch.status === "settled" && row.status !== "settled") {
-      await this.setAsideUnconfirmed_(row, outputs, tip)
+      await this.setAsideUnconfirmed_(outputs, tip)
 
       if (
         isOverpaid(patch.paid_satoshis ?? 0, row.expected_satoshis, settings.overpaymentTolerance)
       ) {
-        await this.alert_({
-          kind: "overpaid",
-          address: row.id,
-          satoshis: patch.paid_satoshis ?? null,
-          txid: patch.txid ?? null,
-          session_id: row.session_id,
-          message: `BSV payment on ${row.id} overpaid: received ${patch.paid_fiat} ${row.currency_code.toUpperCase()} for ${row.fiat_amount} ${row.currency_code.toUpperCase()}. Refund the difference from your wallet.`,
-        })
+        logger.warn(
+          `BSV payment on ${row.id} overpaid: received ${patch.paid_fiat} ${row.currency_code.toUpperCase()} for ${row.fiat_amount} ${row.currency_code.toUpperCase()}. Refund the difference from your wallet.`
+        )
       }
     }
 
@@ -373,7 +353,6 @@ export class PaymentChecker {
     let outputs = initial
     let moved = false
     const facts = new Map<string, OperatorFact[]>()
-    const silent = new Map<string, number>()
 
     // A moved height can change which outputs have enough confirmations, so
     // the new set is gated again, a few times at most.
@@ -395,13 +374,9 @@ export class PaymentChecker {
         for (const [txid, answers] of read) {
           facts.set(txid, answers)
         }
-
-        for (const [txid, count] of read.silent ?? []) {
-          silent.set(txid, count)
-        }
       }
 
-      const verdict = captureVerdict(counting, facts, script, settings, silent)
+      const verdict = captureVerdict(counting, facts, script, settings)
       let changedHeight = false
 
       for (const output of counting) {
@@ -437,8 +412,6 @@ export class PaymentChecker {
       }
 
       if (verdict.ok) {
-        PaymentChecker.waitLogged.delete(row.id)
-
         return { ok: true, outputs, moved }
       }
 
@@ -458,26 +431,18 @@ export class PaymentChecker {
           minimumAcceptedSatoshis(row.expected_satoshis, settings.underpaymentTolerance)
       ) {
         for (const output of rest) {
-          await store.setOutputHeight(output.id, null, { overwrite: true })
+          if (settings.confirmations === 0) {
+            // Without a confirmation to wait for, the height does not take it out of counting.
+            await store.setOutputKind(output.id, "late")
+          } else {
+            await store.setOutputHeight(output.id, null, { overwrite: true })
+          }
         }
 
         moved = true
         outputs = await store.listOutputs([row.id])
 
         continue
-      }
-
-      const last = PaymentChecker.waitLogged.get(row.id)
-
-      if (last === undefined || now - last >= HOUR_MS) {
-        PaymentChecker.waitLogged.set(row.id, now)
-        logger.warn(
-          verdict.gone
-            ? `Payment on ${row.id} is waiting: ${verdict.reason}.`
-            : verdict.waiting
-              ? `Payment on ${row.id} is waiting for a second data service to confirm it: ${verdict.reason}.`
-              : `Payment on ${row.id} is waiting for the data services to agree: ${verdict.reason}.`
-        )
       }
 
       return { ok: false, outputs, moved }
@@ -488,10 +453,10 @@ export class PaymentChecker {
 
   /**
    * Outputs that were not confirmed when the address settled do not count
-   * towards it. They are kept for manual reconciliation.
+   * towards it, and are never counted later. A settled address ignores what
+   * comes after.
    */
   private async setAsideUnconfirmed_(
-    row: AddressRow,
     outputs: OutputRow[],
     tip: number | null
   ): Promise<void> {
@@ -501,41 +466,7 @@ export class PaymentChecker {
     for (const output of outputs) {
       if (output.kind === "counted" && !confirmed.has(output.id)) {
         await store.setOutputKind(output.id, "late")
-        await this.alert_({
-          kind: "late_payment",
-          address: row.id,
-          satoshis: output.satoshis,
-          txid: output.txid,
-          session_id: row.session_id,
-          message: `An output of ${output.satoshis} satoshis (${output.id}) on ${row.id} was not confirmed when the address settled. It was not counted and was recorded for manual reconciliation.`,
-        })
       }
-    }
-  }
-
-  /** Re-quotes a row at a fresh rate. Undefined when no fresh rate is available. */
-  private async requote_(row: AddressRow, now: number): Promise<AddressRow | undefined> {
-    const { store, rates, settings } = this.deps
-
-    try {
-      const rate = await rates.getRate(row.currency_code, { fresh: true })
-      const patch = {
-        bsv_price: rate.price,
-        price_source: rate.source,
-        price_time: rate.time,
-        expected_satoshis: fiatToSatoshis(row.fiat_amount, rate.price),
-        price_locked_until: now + settings.priceLockSeconds * 1000,
-        quote_version: row.quote_version + 1,
-        requote_pending: false,
-      }
-
-      if (!(await store.updateAddress(row.id, patch, { quoteVersion: row.quote_version, notSettled: true }))) {
-        return undefined
-      }
-
-      return { ...row, ...patch }
-    } catch {
-      return undefined
     }
   }
 
@@ -572,7 +503,6 @@ export class PaymentChecker {
     )
     const read = await reader.confirmTransactions(
       [...new Set(all.map((output) => output.txid))],
-      { withoutElectrum: true }
     )
 
     for (const row of rows) {
@@ -636,16 +566,15 @@ export class PaymentChecker {
           satoshis: lost.reduce((sum, output) => sum + output.satoshis, 0),
           txid,
           session_id: row.session_id,
-          message: `Payment invalid: transaction ${txid} is no longer on the chain. Verify it before fulfilling, or ask the customer to pay again.`,
+          message: `Money that paid this order left the chain (BSV payment session ${sessionOf(row)}): do not ship it until the order page shows it paid again.`,
+          level: "warn",
         })
       } else if (patch.invalid_at === null) {
         for (const txid of txids) {
           await store.clearAlert(alertKey({ kind: "invalid", address: row.id, txid }))
         }
 
-        logger.info(
-          `Transaction ${row.txid ?? txids[0]} of the BSV payment on ${row.id} is on the chain again. The invalid mark was cleared.`
-        )
+        logger.info(`BSV payment session ${sessionOf(row)} is paid in full again.`)
       }
     }
   }
@@ -656,10 +585,6 @@ export class PaymentChecker {
     let emitted = 0
 
     for (const row of pending) {
-      if (row.requote_pending) {
-        continue
-      }
-
       const age = now - (row.observed_at ?? now)
       const since = row.last_emitted_at === null ? Infinity : now - row.last_emitted_at
 
@@ -672,7 +597,7 @@ export class PaymentChecker {
             satoshis: row.paid_satoshis || null,
             txid: row.txid,
             session_id: row.session_id,
-            message: `Medusa has not finished the BSV payment on ${row.id} in 3 days. Please look at the order.`,
+            message: `BSV: payment session ${sessionOf(row)} is paid in the wallet, but Medusa would not complete its cart${reasonFor(row.id)}. It needs attention: the buyer paid.`,
           })
         }
 

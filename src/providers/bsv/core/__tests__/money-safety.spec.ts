@@ -28,7 +28,7 @@ function checkerFor(
   store: MemoryStore,
   observed: Record<string, ObservedOutput[]>,
   clock: { now: number },
-  options: { tip?: () => number; rate?: number } = {}
+  options: { tip?: () => number; rate?: number; confirmations?: 0 | 1 | 2; unknown?: string[] } = {}
 ) {
   const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn() }
   const emitted: string[] = []
@@ -42,9 +42,17 @@ function checkerFor(
   const reader = {
     beginRun: jest.fn(),
     tip: jest.fn(async () => ({ height: options.tip ? options.tip() : TIP, provider: "whatsonchain" })),
-    confirmTransactions: jest.fn(
-      truthfulOperators(observed, async () => (options.tip ? options.tip() : TIP))
-    ),
+    confirmTransactions: jest.fn(async (txids: string[]) => {
+      const all = await truthfulOperators(observed, async () => (options.tip ? options.tip() : TIP))(txids)
+
+      for (const txid of options.unknown ?? []) {
+        if (all.has(txid)) {
+          all.set(txid, [])
+        }
+      }
+
+      return all
+    }),
     readAddresses: jest.fn(async (watched: { address: string }[]) => {
       const result = new Map()
 
@@ -61,8 +69,7 @@ function checkerFor(
       xpubId: account.id,
       store,
       reader: reader as any,
-      rates: rates as any,
-      settings: settingsFor({ xpub: "x" }),
+      settings: settingsFor({ xpub: "x", confirmations: options.confirmations }),
       logger,
       emit: async (_p, address) => {
         emitted.push(address)
@@ -288,12 +295,35 @@ describe("money safety", () => {
     }
 
     expect((await store.getAddress(A0))!.status).toBe("settled")
-    // The unconfirmed extra is kept for manual reconciliation, not counted.
+    // The unconfirmed extra is not counted, and it raises no alert of its own.
     const dust = (await store.listOutputs([A0])).find((output) => output.txid === "dust")!
 
     expect(dust.kind).toBe("late")
-    expect(job.logger.error).toHaveBeenCalledWith(expect.stringContaining("dust:0"))
+    expect(job.logger.error).not.toHaveBeenCalled()
     expect((await store.getAddress(A0))!.paid_satoshis).toBe(100_000)
+  })
+
+  it("with 0 confirmations, an extra output that no service lists does not block a full payment", async () => {
+    const store = new MemoryStore()
+    const clock = { now: Date.now() }
+    const A0 = addressAt(0)
+
+    await seed(store, row({ price_locked_until: clock.now + 600_000, next_check_at: clock.now }))
+
+    const observed = { [A0]: [out("tx1", 100_000, null), out("dust", 1, null)] }
+    const job = checkerFor(store, observed, clock, { confirmations: 0, unknown: ["dust"] })
+
+    for (let i = 0; i < 6; i += 1) {
+      await job.make().run()
+      clock.now += 15_000
+    }
+
+    const settled = await store.getAddress(A0)
+    const dust = (await store.listOutputs([A0])).find((output) => output.txid === "dust")!
+
+    expect(settled!.status).toBe("settled")
+    expect(settled!.paid_satoshis).toBe(100_000)
+    expect(dust.kind).toBe("late")
   })
 
   it("two partial outputs settle together once both are confirmed", async () => {

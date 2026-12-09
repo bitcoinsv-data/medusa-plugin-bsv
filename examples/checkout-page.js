@@ -6,21 +6,28 @@
  *     and the plain address and amount with copy-to-clipboard buttons
  *   - price lock countdown; on expiry (or the refresh icon) the amount is
  *     re-quoted through the plugin's store route, keeping the address
- *   - the cart is read every 2 seconds: the first sighting of a payment
- *     switches to the receipt screen, later reads advance the confirmation
- *     count
+ *   - the cart is read in one loop, every 3 seconds until a payment is seen
+ *     and every 5 seconds after that, waiting longer after a failed read: the
+ *     first sighting of a payment switches to the receipt screen, later reads
+ *     advance the confirmation count
  *   - the receipt shows what was sent (BSV, and fiat at the quoted rate)
  *     against what was due, and any shortfall or excess
  *   - an underpayment is flagged as partial; once it confirms, the remainder
  *     is quoted on a fresh address at the current rate and "Pay remaining"
  *     returns to the payment screen for it
  *   - every text in the session's `credits` is shown near the payment details
+ *     (it holds "Powered by CoinGecko" when CoinGecko gave the price)
  *
  * The order is placed server-side when the payment is seen, and marked paid
- * once it confirms.
+ * once it confirms. When the cart shows as completed and nothing is left to
+ * pay, the page completes the cart (POST /store/carts/{id}/complete), which
+ * returns that order, and sends the customer to
+ * {STOREFRONT_URL}/order/{id}/confirmed. Without STOREFRONT_URL it shows
+ * "Order placed".
  *
  *   MEDUSA_URL=https://store.example.com \
  *   ADMIN_EMAIL=you@example.com ADMIN_PASSWORD=... \
+ *   STOREFRONT_URL=https://shop.example.com \
  *   node examples/checkout-page.js <cart_id>
  *
  * It signs in as an admin only to read a publishable key, like create-cart.js.
@@ -37,6 +44,7 @@ const MEDUSA = process.env.MEDUSA_URL ?? "http://localhost:9000"
 const ADMIN_EMAIL = process.env.ADMIN_EMAIL ?? "admin@medusa.local"
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD ?? "supersecret"
 const CART_ID = process.argv[2] ?? process.env.CART_ID ?? ""
+const STOREFRONT_URL = (process.env.STOREFRONT_URL ?? "").replace(/[/]+$/, "")
 
 async function getPublishableKey() {
   const auth = await fetch(`${MEDUSA}/auth/user/emailpass`, {
@@ -190,7 +198,7 @@ const page = (publishableKey) => `<!doctype html>
     <!-- Payment screen -->
     <div id="payment">
       <div class="header">
-        <span class="id" id="cart-label">Cart</span>
+        <span class="id" id="cart-label">Pay with BSV</span>
         <span class="total" id="cart-total">-</span>
       </div>
       <div id="paid-rows" class="hidden">
@@ -261,6 +269,7 @@ const page = (publishableKey) => `<!doctype html>
   const CART_ID = ${JSON.stringify(CART_ID)}
   const MEDUSA = ${JSON.stringify(MEDUSA)}
   const KEY = ${JSON.stringify(publishableKey)}
+  const STOREFRONT_URL = ${JSON.stringify(STOREFRONT_URL)}
   const SATS = 100000000
   let FINAL_CONFIRMATIONS = 2
 
@@ -271,8 +280,10 @@ const page = (publishableKey) => `<!doctype html>
   let cart = null
   let qr = null
   let timer = null
-  let poller = null
-  let orderPoll = null
+  let pollTimer = null
+  let pollRun = 0
+  let placedOrder = null
+  let payingRemainder = false
 
   // ---- Data -------------------------------------------------------------
 
@@ -303,6 +314,17 @@ const page = (publishableKey) => `<!doctype html>
     return session
   }
 
+  // The plugin has placed the order already: this returns it.
+  const completeCart = async () => {
+    const res = await fetch(MEDUSA + "/store/carts/" + CART_ID + "/complete", {
+      method: "POST",
+      headers: { "x-publishable-api-key": KEY },
+    })
+    const body = await res.json().catch(() => ({}))
+    if (!res.ok || body.type !== "order") throw new Error("Cart completion failed with " + res.status)
+    return body.order
+  }
+
   // ---- Payment screen ---------------------------------------------------
 
   const fiat = (amount) =>
@@ -316,7 +338,6 @@ const page = (publishableKey) => `<!doctype html>
     const uri = d.payment_uri
 
     $("credits").textContent = (d.credits || []).join(" · ")
-    $("cart-label").textContent = "Cart " + CART_ID.slice(-6).toUpperCase()
     $("cart-total").textContent = fiat(d.fiat_amount)
 
     // Settled underpayments are carried in fiat, valued at the rate they were
@@ -452,25 +473,10 @@ const page = (publishableKey) => `<!doctype html>
         : "Seen on the network, waiting for confirmation"
   }
 
-  // Polls the cart until the payment check has placed the order.
-  const watchOrder = () => {
-    if (orderPoll) return
-    const check = async () => {
-      try {
-        await fetchCart()
-        if (cart.completed_at) {
-          clearInterval(orderPoll)
-          $("order").textContent = "Order placed"
-        }
-      } catch {}
-    }
-    check()
-    orderPoll = setInterval(check, 2000)
-  }
-
   $("pay-remaining").addEventListener("click", async () => {
     try {
       await requote()
+      payingRemainder = true
       $("receipt").classList.add("hidden")
       $("payment").classList.remove("hidden")
       renderPayment()
@@ -482,30 +488,52 @@ const page = (publishableKey) => `<!doctype html>
 
   // ---- Polling ----------------------------------------------------------
 
-  // The server watches the chain; the page only reads the cart every 2 seconds (the read costs no call to a data service).
+  // The server watches the chain; the page only reads the cart, one read at a
+  // time: every 3 seconds until a payment is seen, then every 5 seconds, and
+  // longer (2, 4, then 6 seconds at most) after a failed read.
   const startPolling = () => {
-    clearInterval(poller)
+    clearTimeout(pollTimer)
+    const run = ++pollRun
+    let failures = 0
+
     const poll = async () => {
+      let seen = false
+      let stop = false
       try {
         await fetchCart()
         session = findSession()
         const d = session.data
         FINAL_CONFIRMATIONS = d.required_confirmations ?? 2
-        if (d.payment_status !== 0 || cart.completed_at) {
+        if (d.payment_status !== 0) payingRemainder = false
+        seen = d.payment_status !== 0 || (Boolean(cart.completed_at) && !payingRemainder)
+        if (seen) {
           clearInterval(timer)
           await showReceipt({
             txid: d.txid,
             status: d.confirmations,
             value: d.payment_status === 2 ? d.paid_satoshis : d.expected_satoshis,
           })
-          watchOrder()
         }
-        if (cart.completed_at && d.payment_status === 2 && !d.underpaid) {
-          clearInterval(poller)
+        if (cart.completed_at && !d.underpaid && !placedOrder) {
+          placedOrder = await completeCart()
+          if (STOREFRONT_URL) {
+            stop = true
+            window.location.href = STOREFRONT_URL + "/order/" + placedOrder.id + "/confirmed"
+          } else {
+            $("order").textContent = "Order placed"
+          }
         }
-      } catch {}
+        if (placedOrder && d.payment_status === 2 && !d.underpaid) stop = true
+        failures = 0
+      } catch {
+        failures += 1
+      }
+      if (stop || run !== pollRun) return
+      const wait = failures ? Math.min(2 ** failures, 6) * 1000 : seen ? 5000 : 3000
+      pollTimer = setTimeout(poll, wait)
     }
-    poller = setInterval(poll, 2000)
+
+    poll()
   }
 
   // ---- Copy to clipboard ------------------------------------------------
@@ -564,7 +592,6 @@ const page = (publishableKey) => `<!doctype html>
           status: d.confirmations,
           value: d.payment_status === 2 ? d.paid_satoshis : d.expected_satoshis,
         })
-        watchOrder()
         startPolling()
         return
       }

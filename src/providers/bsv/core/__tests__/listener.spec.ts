@@ -21,7 +21,7 @@ async function until(check: () => boolean | Promise<boolean>, timeout = 5000, la
   throw new Error(`Timed out waiting for ${label}`)
 }
 
-const logger = () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn() })
+const logger = () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() })
 const sh = (index: number) => scripthashForAddress(addressAt(index))
 const PROVIDER = "bsv_bsv"
 const FAST = {
@@ -435,7 +435,8 @@ describe("PaymentListener", () => {
     const listener = make({ logger: target })
 
     await listener.ensure()
-    await until(() => target.warn.mock.calls.some(([text]) => /allowance is used up/.test(String(text))))
+    await until(() => target.debug.mock.calls.some(([text]) => /allowance is used up/.test(String(text))))
+    expect(target.warn).not.toHaveBeenCalled()
     await wait(250)
 
     const attempts = electrum.requests.filter((item) => item.method === "blockchain.scripthash.subscribe")
@@ -605,7 +606,8 @@ describe("PaymentListener", () => {
       })
 
       await listener.ensure()
-      await until(() => target.warn.mock.calls.some(([text]) => /hit an error: boom/.test(String(text))))
+      await until(() => target.debug.mock.calls.some(([text]) => /hit an error: boom/.test(String(text))))
+      expect(target.warn).not.toHaveBeenCalled()
       await wait(50)
       expect(unhandled).not.toHaveBeenCalled()
     } finally {
