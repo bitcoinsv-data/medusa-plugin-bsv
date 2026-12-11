@@ -101,12 +101,6 @@ export interface OperatorFact {
  */
 export type Confirmations = Map<string, OperatorFact[]> & {
   silent?: Map<string, number>
-  /**
-   * Per transaction, how many different services said in so many words that
-   * they do not know it. A busy, partial or unreadable answer is not counted,
-   * and two entries on one endpoint are one service.
-   */
-  notFound?: Map<string, number>
 }
 
 /** What one data service's transaction history says about an address. */
@@ -135,8 +129,8 @@ function stillNeeded(addresses: string[], result: Map<string, HistoryAnswer>): s
   return needed
 }
 
-/** Operators that must answer, and agree, before money is captured. */
-export const GATE_OPERATORS = 2
+/** Answers read per transaction: the first service that answers decides, the next is asked only when one fails. */
+export const GATE_OPERATORS = 1
 
 export function normalizeProviders(
   list: (RestChainProviderName | ChainProviderConfig)[] | undefined
@@ -324,11 +318,12 @@ export class ChainReader {
   }
 
   /**
-   * Reads the transactions fresh from the data services, in order, until two
-   * different operators have answered for every one of them. Nothing here
-   * comes from a cache that another service filled: each answer is the
-   * service's own, so two answers are two opinions. A transaction fewer than
-   * two operators answered for comes back with fewer than two entries.
+   * Reads the transactions fresh from the data services, in order, until a
+   * service has answered for every one of them. The next service is asked
+   * only for the transactions the previous ones left without an answer.
+   * Nothing here comes from a cache that another service filled: each answer
+   * is the service's own. A transaction no service answered for comes back
+   * with no entry.
    */
   async confirmTransactions(txids: string[]): Promise<Confirmations> {
     const result: Confirmations = new Map<string, OperatorFact[]>(
@@ -337,10 +332,6 @@ export class ChainReader {
     const silent = new Map<string, number>()
 
     result.silent = silent
-
-    const notFoundBy = new Map<string, Set<string>>()
-
-    result.notFound = new Map()
 
     // Two entries that point at one endpoint are one operator, not two.
     const answered = new Map<string, Set<string>>()
@@ -363,22 +354,9 @@ export class ChainReader {
         continue
       }
 
-      const refused = new Set<string>()
-      const facts = await this.attempt(entry, () =>
-        entry.service.readTransactions!(lacking, refused)
-      )
+      const facts = await this.attempt(entry, () => entry.service.readTransactions!(lacking))
 
       if (facts) {
-        for (const txid of refused) {
-          if (!facts.some((fact) => fact.txid === txid)) {
-            const by = notFoundBy.get(txid) ?? new Set<string>()
-
-            by.add(entry.endpoint)
-            notFoundBy.set(txid, by)
-            result.notFound!.set(txid, by.size)
-          }
-        }
-
         for (const txid of lacking) {
           if (!facts.some((fact) => fact.txid === txid)) {
             silent.set(txid, (silent.get(txid) ?? 0) + 1)

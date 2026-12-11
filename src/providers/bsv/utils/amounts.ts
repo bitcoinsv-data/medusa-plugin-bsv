@@ -18,6 +18,14 @@ export function fiatToSatoshis(fiatAmount: number, bsvPrice: number): number {
   )
 }
 
+/**
+ * The satoshis due for a fiat amount at a price: rounded up to the smallest
+ * unit, and never less than one satoshi.
+ */
+export function dueSatoshis(fiatAmount: number, bsvPrice: number): number {
+  return Math.max(1, fiatToSatoshis(fiatAmount, bsvPrice))
+}
+
 export function satoshisToBsv(satoshis: number): number {
   return satoshis / SATOSHIS_PER_BSV
 }

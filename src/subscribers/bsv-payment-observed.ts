@@ -13,12 +13,8 @@ import {
   processPaymentWorkflowId,
 } from "@medusajs/medusa/core-flows"
 
-import {
-  bindContainer,
-  clearPlaceFailure,
-  recordPlaceFailure,
-  sharedStore,
-} from "../providers/bsv/core/runtime"
+import { raiseAlert } from "../providers/bsv/core/alerts"
+import { bindContainer, sharedStore } from "../providers/bsv/core/runtime"
 
 /** Emitted by the plugin's check job instead of Medusa's webhook event. */
 export const BSV_PAYMENT_EVENT = "bsv.payment_observed"
@@ -49,16 +45,12 @@ export default async function bsvPaymentObservedHandler({
   try {
     await placeOrder(container, processed, sessionId)
   } catch (error) {
-    // The reason is kept for the line that says an order was not placed.
     if (address) {
-      recordPlaceFailure(address, error)
+      // The merchant is told at the first failure; the job keeps trying.
+      await orderNotPlaced(container, event.data?.provider, address, error)
     }
 
     throw error
-  }
-
-  if (address) {
-    clearPlaceFailure(address)
   }
 
   if (address && observed !== undefined && sessionId) {
@@ -67,6 +59,45 @@ export default async function bsvPaymentObservedHandler({
     if (row && observed > row.applied_seq) {
       await store!.updateAddress(address, { applied_seq: observed })
     }
+  }
+}
+
+/** Raises the `order_not_placed` alert, once per payment. Never throws. */
+async function orderNotPlaced(
+  container: SubscriberArgs["container"],
+  provider: string | undefined,
+  address: string,
+  error: unknown
+): Promise<void> {
+  try {
+    const store = sharedStore()
+    const row = await store.getAddress(address)
+
+    if (!row) {
+      return
+    }
+
+    const session = row.session_id ?? row.idempotency_key ?? ""
+    const reason = error instanceof Error ? error.message : String(error)
+
+    await raiseAlert(
+      {
+        provider: provider ?? "bsv_bsv",
+        store,
+        logger: container.resolve(ContainerRegistrationKeys.LOGGER),
+        app: () => container as never,
+      },
+      {
+        kind: "order_not_placed",
+        address,
+        satoshis: row.paid_satoshis || null,
+        txid: row.txid,
+        session_id: row.session_id ?? row.idempotency_key,
+        message: `BSV: payment session ${session} is paid in the wallet, but Medusa would not complete its cart${reason ? ` (${reason})` : ""}. It needs attention: the buyer paid.`,
+      }
+    )
+  } catch {
+    // The failure itself is what matters: it goes back to the event bus.
   }
 }
 
@@ -82,8 +113,8 @@ async function placeOrder(
     switch (processed.action) {
       case PaymentActions.SUCCESSFUL:
         // A payment Medusa already captured needs nothing more: running the
-        // workflow again would only send `payment.captured` a second time (for
-        // example when a payment turns invalid, or is cleared) and hold the cart lock.
+        // workflow again would only send `payment.captured` a second time and
+        // hold the cart lock.
         if (await alreadyCaptured(container, sessionId)) {
           // The cart may still have no order when Medusa refused it the first time.
           const openCart = await findOpenCart(container, sessionId)

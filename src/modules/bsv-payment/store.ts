@@ -51,15 +51,6 @@ export interface AddressRow {
   last_emitted_at: number | null
   observed_at: number | null
   requote_pending: boolean
-
-  /** When the payment was last read by transaction id after capture. */
-  last_watch_at: number | null
-  /** When the payment reached 6 confirmations and stopped being watched. */
-  watch_done_at: number | null
-  /** Consecutive reads in which no service had the transaction. */
-  missing_reads: number
-  /** When the transaction was found missing for good. Cleared if it is found again. */
-  invalid_at: number | null
 }
 
 export type AddressPatch = Partial<
@@ -83,6 +74,27 @@ export interface WindowRow {
   used: number
   until: number | null
   value: string | null
+}
+
+/** The statuses the BSV payments list in Admin filters on. */
+export type ReceivedStatus = "all" | "complete" | "pending" | "cancelled"
+
+/** What the BSV payments list in Admin asks for. */
+export interface ReceivedFilter {
+  status?: ReceivedStatus
+  /** Text to find in the address, a txid, or a payment session id. */
+  q?: string
+  /** Payment sessions whose addresses match too: those of an order found by its number. */
+  sessionIds?: string[]
+}
+
+/** An address in the BSV payments list, with the time its row was last written. */
+export type ReceivedRow = AddressRow & { updated_at: number }
+
+/** An alert waiting in its window row to be sent. */
+export interface StoredAlert {
+  key: string
+  value: string
 }
 
 export interface UpdateGuard {
@@ -126,19 +138,24 @@ export interface BsvStore {
   /** Moves a counted output to another ledger kind, once. */
   setOutputKind(id: string, kind: OutputKind): Promise<void>
   listOutputs(addresses: string[]): Promise<OutputRow[]>
-  dueAddresses(now: number, limit: number, xpubId?: string): Promise<AddressRow[]>
   /**
-   * Settled rows still to be watched to 6 confirmations: not read since
-   * `readBefore` and not settled since then (the capture gate has just read
-   * those), inside the watch window. Least recently read first.
+   * Rows of these keys due for a read: inside their watch window, or with a
+   * payment being confirmed, whatever the window says.
    */
-  watchedPayments(
-    now: number,
-    readBefore: number,
-    limit: number,
-    xpubId?: string
-  ): Promise<AddressRow[]>
-  unappliedAddresses(limit: number, xpubId?: string): Promise<AddressRow[]>
+  dueAddresses(now: number, limit: number, xpubIds: string[]): Promise<AddressRow[]>
+  unappliedAddresses(limit: number, xpubIds: string[]): Promise<AddressRow[]>
+  /** Every wallet key that has addresses. */
+  xpubIds(): Promise<string[]>
+  /** One address of a key and the payment session it was handed out for. */
+  anyKeyOf(xpubId: string): Promise<{ address: string; idempotency_key: string | null } | undefined>
+  /**
+   * Addresses that received money, newest first, for the BSV payments list
+   * in Admin, each with the time its row was last written.
+   */
+  listReceivedAddresses(
+    filter: ReceivedFilter & { offset?: number; limit?: number }
+  ): Promise<ReceivedRow[]>
+  countReceivedAddresses(filter: ReceivedFilter): Promise<number>
   /** Rows by address, for a check of a few rows. Deleted rows are left out. */
   addressesById(addresses: string[]): Promise<AddressRow[]>
   /**
@@ -155,11 +172,18 @@ export interface BsvStore {
 
   /**
    * Claims a merchant alert: true for the one caller that records it, false
-   * when it was already raised. One window row `alert:<key>`, no expiry.
+   * when it was already raised. One window row `alert:<key>`, no expiry,
+   * holding `value` (what is left to send).
    */
-  claimAlert(key: string): Promise<boolean>
+  claimAlert(key: string, value?: string | null): Promise<boolean>
   /** Lets an alert be raised again, for a problem that cleared. */
   clearAlert(key: string): Promise<void>
+  /** Whether an alert whose key starts with `prefix` is recorded. */
+  hasAlert(prefix: string): Promise<boolean>
+  /** Alerts still to be sent. */
+  pendingAlerts(): Promise<StoredAlert[]>
+  /** Records how sending an alert went. */
+  markAlert(key: string, value: string): Promise<void>
 
   reserve(id: string, limit: number, expiresAt: number): Promise<boolean>
   getWindow(id: string): Promise<WindowRow | undefined>
@@ -185,7 +209,7 @@ export interface Connection {
   ): Promise<{ rows?: Record<string, unknown>[] }>
 }
 
-/** A new address is still watched this long after its quote ended (the same grace the ledger uses). */
+/** A new address is still followed by the live line this long after its quote ended. */
 export const ACTIVE_GRACE_MS = 60_000
 
 const TIME_COLUMNS = new Set([
@@ -200,9 +224,6 @@ const TIME_COLUMNS = new Set([
   "last_checked_at",
   "last_emitted_at",
   "observed_at",
-  "last_watch_at",
-  "watch_done_at",
-  "invalid_at",
 ])
 
 const ADDRESS_COLUMNS = [
@@ -238,20 +259,7 @@ const ADDRESS_COLUMNS = [
   "last_emitted_at",
   "observed_at",
   "requote_pending",
-  "last_watch_at",
-  "watch_done_at",
-  "missing_reads",
-  "invalid_at",
 ] as const
-
-/**
- * The columns an insert writes: the ones added in 1.0.1 are left to their
- * database defaults, so a checkout still works before `db:migrate` is run.
- */
-const INSERT_COLUMNS = ADDRESS_COLUMNS.filter(
-  (column) =>
-    !["last_watch_at", "watch_done_at", "missing_reads", "invalid_at"].includes(column)
-)
 
 const PATCH_COLUMNS = new Set<string>(
   ADDRESS_COLUMNS.filter(
@@ -299,10 +307,6 @@ function toAddressRow(row: Record<string, unknown>): AddressRow {
     last_emitted_at: ms(row.last_emitted_at),
     observed_at: ms(row.observed_at),
     requote_pending: Boolean(row.requote_pending),
-    last_watch_at: ms(row.last_watch_at),
-    watch_done_at: ms(row.watch_done_at),
-    missing_reads: Number(row.missing_reads ?? 0),
-    invalid_at: ms(row.invalid_at),
   }
 }
 
@@ -340,6 +344,65 @@ function dbValue(column: string, value: unknown): unknown {
 
 const placeholders = (count: number) => Array(count).fill("?").join(", ")
 
+/** Text for a LIKE pattern, taken literally. */
+export const likeText = (text: string) => text.replace(/[%_\\]/g, "\\$&")
+
+/** The value of an alert waiting to be sent starts with this. */
+export const PENDING_ALERT = '{"state":"pending"'
+
+const RECEIVED_STATUSES: Record<Exclude<ReceivedStatus, "all">, string[]> = {
+  complete: ["settled"],
+  pending: ["new", "in_progress"],
+  cancelled: ["canceled"],
+}
+
+/** The WHERE clause of the BSV payments list, and its bindings. */
+function receivedWhere(filter: ReceivedFilter): { sql: string; bindings: unknown[] } {
+  const parts = [
+    "a.deleted_at IS NULL",
+    "EXISTS (SELECT 1 FROM bsv_payment_output o WHERE o.address = a.id AND o.kind <> 'before_issue')",
+  ]
+  const bindings: unknown[] = []
+  const statuses = filter.status && filter.status !== "all" ? RECEIVED_STATUSES[filter.status] : undefined
+
+  if (statuses) {
+    parts.push(`a.status IN (${placeholders(statuses.length)})`)
+    bindings.push(...statuses)
+  }
+
+  const q = filter.q?.trim().slice(0, 100)
+  const sessions = filter.sessionIds ?? []
+
+  if (q || sessions.length) {
+    const any: string[] = []
+
+    if (q) {
+      const pattern = `%${likeText(q)}%`
+
+      any.push(
+        "a.id ILIKE ?",
+        "a.txid ILIKE ?",
+        "a.session_id ILIKE ?",
+        "a.idempotency_key ILIKE ?",
+        "EXISTS (SELECT 1 FROM bsv_payment_output t WHERE t.address = a.id AND t.txid ILIKE ?)"
+      )
+      bindings.push(pattern, pattern, pattern, pattern, pattern)
+    }
+
+    if (sessions.length) {
+      any.push(
+        `a.session_id IN (${placeholders(sessions.length)})`,
+        `a.idempotency_key IN (${placeholders(sessions.length)})`
+      )
+      bindings.push(...sessions, ...sessions)
+    }
+
+    parts.push(`(${any.join(" OR ")})`)
+  }
+
+  return { sql: parts.join(" AND "), bindings }
+}
+
 export class PgStore implements BsvStore {
   constructor(private readonly db: Connection) {}
 
@@ -370,12 +433,12 @@ export class PgStore implements BsvStore {
   }
 
   async insertAddress(row: AddressRow): Promise<boolean> {
-    const values = INSERT_COLUMNS.map((column) =>
+    const values = ADDRESS_COLUMNS.map((column) =>
       dbValue(column, row[column as keyof AddressRow])
     )
     const rows = await this.rows(
-      `INSERT INTO bsv_payment_address (${INSERT_COLUMNS.join(", ")})
-       VALUES (${placeholders(INSERT_COLUMNS.length)})
+      `INSERT INTO bsv_payment_address (${ADDRESS_COLUMNS.join(", ")})
+       VALUES (${placeholders(ADDRESS_COLUMNS.length)})
        ON CONFLICT (id) DO NOTHING RETURNING id`,
       values
     )
@@ -545,47 +608,82 @@ export class PgStore implements BsvStore {
     return rows.map(toOutputRow)
   }
 
-  async dueAddresses(now: number, limit: number, xpubId?: string): Promise<AddressRow[]> {
+  async dueAddresses(now: number, limit: number, xpubIds: string[]): Promise<AddressRow[]> {
+    if (!xpubIds.length) {
+      return []
+    }
+
     const rows = await this.rows(
       `SELECT * FROM bsv_payment_address
-       WHERE next_check_at <= ? AND watch_until > ? AND deleted_at IS NULL
-         AND (?::text IS NULL OR xpub_id = ?)
+       WHERE next_check_at <= ? AND (watch_until > ? OR status = 'in_progress')
+         AND deleted_at IS NULL AND xpub_id IN (${placeholders(xpubIds.length)})
        ORDER BY next_check_at LIMIT ?`,
-      [new Date(now), new Date(now), xpubId ?? null, xpubId ?? null, limit]
+      [new Date(now), new Date(now), ...xpubIds, limit]
     )
 
     return rows.map(toAddressRow)
   }
 
-  async watchedPayments(
-    now: number,
-    readBefore: number,
-    limit: number,
-    xpubId?: string
-  ): Promise<AddressRow[]> {
-    const rows = await this.rows(
-      `SELECT * FROM bsv_payment_address
-       WHERE status = 'settled' AND watch_done_at IS NULL
-         AND watch_until > ? AND (last_watch_at IS NULL OR last_watch_at <= ?)
-         AND (settled_at IS NULL OR settled_at <= ?)
-         AND deleted_at IS NULL AND (?::text IS NULL OR xpub_id = ?)
-       ORDER BY last_watch_at NULLS FIRST LIMIT ?`,
-      [new Date(now), new Date(readBefore), new Date(readBefore), xpubId ?? null, xpubId ?? null, limit]
-    )
+  async unappliedAddresses(limit: number, xpubIds: string[]): Promise<AddressRow[]> {
+    if (!xpubIds.length) {
+      return []
+    }
 
-    return rows.map(toAddressRow)
-  }
-
-  async unappliedAddresses(limit: number, xpubId?: string): Promise<AddressRow[]> {
     const rows = await this.rows(
       `SELECT * FROM bsv_payment_address
        WHERE observed_seq > applied_seq AND deleted_at IS NULL
-         AND (?::text IS NULL OR xpub_id = ?)
+         AND xpub_id IN (${placeholders(xpubIds.length)})
        ORDER BY last_emitted_at NULLS FIRST LIMIT ?`,
-      [xpubId ?? null, xpubId ?? null, limit]
+      [...xpubIds, limit]
     )
 
     return rows.map(toAddressRow)
+  }
+
+  async xpubIds(): Promise<string[]> {
+    const rows = await this.rows("SELECT DISTINCT xpub_id FROM bsv_payment_address")
+
+    return rows.map((row) => String(row.xpub_id))
+  }
+
+  async anyKeyOf(
+    xpubId: string
+  ): Promise<{ address: string; idempotency_key: string | null } | undefined> {
+    const rows = await this.rows(
+      `SELECT id, idempotency_key FROM bsv_payment_address
+       WHERE xpub_id = ? AND idempotency_key IS NOT NULL ORDER BY issued_at DESC LIMIT 1`,
+      [xpubId]
+    )
+
+    return rows.length
+      ? { address: String(rows[0].id), idempotency_key: (rows[0].idempotency_key as string | null) ?? null }
+      : undefined
+  }
+
+  async listReceivedAddresses(
+    filter: ReceivedFilter & { offset?: number; limit?: number }
+  ): Promise<ReceivedRow[]> {
+    const where = receivedWhere(filter)
+    const page = filter.limit === undefined ? "" : " LIMIT ? OFFSET ?"
+    const rows = await this.rows(
+      `SELECT a.* FROM bsv_payment_address a WHERE ${where.sql}
+       ORDER BY a.created_at DESC, a.id${page}`,
+      filter.limit === undefined
+        ? where.bindings
+        : [...where.bindings, filter.limit, filter.offset ?? 0]
+    )
+
+    return rows.map((row) => ({ ...toAddressRow(row), updated_at: ms(row.updated_at) as number }))
+  }
+
+  async countReceivedAddresses(filter: ReceivedFilter): Promise<number> {
+    const where = receivedWhere(filter)
+    const rows = await this.rows(
+      `SELECT COUNT(*) AS count FROM bsv_payment_address a WHERE ${where.sql}`,
+      where.bindings
+    )
+
+    return Number(rows[0]?.count ?? 0)
   }
 
   async addressesById(addresses: string[]): Promise<AddressRow[]> {
@@ -616,12 +714,12 @@ export class PgStore implements BsvStore {
     )
   }
 
-  async claimAlert(key: string): Promise<boolean> {
+  async claimAlert(key: string, value: string | null = null): Promise<boolean> {
     const rows = await this.rows(
-      `INSERT INTO bsv_payment_window (id, used, until, value) VALUES (?, 0, NULL, NULL)
+      `INSERT INTO bsv_payment_window (id, used, until, value) VALUES (?, 0, NULL, ?)
        ON CONFLICT (id) DO NOTHING
        RETURNING id`,
-      [`alert:${key}`]
+      [`alert:${key}`, value]
     )
 
     return rows.length === 1
@@ -629,6 +727,31 @@ export class PgStore implements BsvStore {
 
   async clearAlert(key: string): Promise<void> {
     await this.rows("DELETE FROM bsv_payment_window WHERE id = ?", [`alert:${key}`])
+  }
+
+  async hasAlert(prefix: string): Promise<boolean> {
+    const rows = await this.rows(
+      "SELECT id FROM bsv_payment_window WHERE id LIKE ? LIMIT 1",
+      [`${likeText(`alert:${prefix}`)}%`]
+    )
+
+    return rows.length > 0
+  }
+
+  async pendingAlerts(): Promise<StoredAlert[]> {
+    const rows = await this.rows(
+      "SELECT id, value FROM bsv_payment_window WHERE id LIKE 'alert:%' AND value LIKE ? ORDER BY id",
+      [`${likeText(PENDING_ALERT)}%`]
+    )
+
+    return rows.map((row) => ({ key: String(row.id).slice("alert:".length), value: String(row.value) }))
+  }
+
+  async markAlert(key: string, value: string): Promise<void> {
+    await this.rows(
+      "UPDATE bsv_payment_window SET value = ?, updated_at = now() WHERE id = ?",
+      [value, `alert:${key}`]
+    )
   }
 
   async reserve(id: string, limit: number, expiresAt: number): Promise<boolean> {

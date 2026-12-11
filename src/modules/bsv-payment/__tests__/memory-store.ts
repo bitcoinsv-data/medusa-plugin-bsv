@@ -4,9 +4,18 @@ import {
   AddressRow,
   BsvStore,
   OutputRow,
+  PENDING_ALERT,
+  ReceivedFilter,
+  StoredAlert,
   UpdateGuard,
   WindowRow,
 } from "../store"
+
+const RECEIVED: Record<string, string[]> = {
+  complete: ["settled"],
+  pending: ["new", "in_progress"],
+  cancelled: ["canceled"],
+}
 
 /** An in-memory store with the same rules as the SQL statements, for unit tests. */
 export class MemoryStore implements BsvStore {
@@ -135,43 +144,85 @@ export class MemoryStore implements BsvStore {
       .map((output) => ({ ...output }))
   }
 
-  async dueAddresses(now: number, limit: number, xpubId?: string) {
+  async dueAddresses(now: number, limit: number, xpubIds: string[]) {
     return [...this.addresses.values()]
       .filter(
         (row) =>
           row.next_check_at <= now &&
-          row.watch_until > now &&
-          (!xpubId || row.xpub_id === xpubId)
+          (row.watch_until > now || row.status === "in_progress") &&
+          xpubIds.includes(row.xpub_id)
       )
       .sort((a, b) => a.next_check_at - b.next_check_at)
       .slice(0, limit)
       .map((row) => ({ ...row }))
   }
 
-  async watchedPayments(now: number, readBefore: number, limit: number, xpubId?: string) {
+  async unappliedAddresses(limit: number, xpubIds: string[]) {
     return [...this.addresses.values()]
-      .filter(
-        (row) =>
-          row.status === "settled" &&
-          row.watch_done_at === null &&
-          row.watch_until > now &&
-          (row.settled_at === null || row.settled_at <= readBefore) &&
-          (row.last_watch_at === null || row.last_watch_at <= readBefore) &&
-          (!xpubId || row.xpub_id === xpubId)
-      )
-      .sort((a, b) => (a.last_watch_at ?? 0) - (b.last_watch_at ?? 0))
+      .filter((row) => row.observed_seq > row.applied_seq && xpubIds.includes(row.xpub_id))
       .slice(0, limit)
       .map((row) => ({ ...row }))
   }
 
-  async unappliedAddresses(limit: number, xpubId?: string) {
+  async xpubIds() {
+    return [...new Set([...this.addresses.values()].map((row) => row.xpub_id))]
+  }
+
+  async anyKeyOf(xpubId: string) {
+    const found = [...this.addresses.values()]
+      .filter((row) => row.xpub_id === xpubId && row.idempotency_key !== null)
+      .sort((a, b) => b.issued_at - a.issued_at)[0]
+
+    return found ? { address: found.id, idempotency_key: found.idempotency_key } : undefined
+  }
+
+  private received(filter: ReceivedFilter): AddressRow[] {
+    const q = filter.q?.trim().slice(0, 100).toLowerCase()
+    const sessions = filter.sessionIds ?? []
+    const statuses = filter.status && filter.status !== "all" ? RECEIVED[filter.status] : undefined
+    const has = (value: string | null) => Boolean(q && value && value.toLowerCase().includes(q))
+
     return [...this.addresses.values()]
-      .filter(
-        (row) =>
-          row.observed_seq > row.applied_seq && (!xpubId || row.xpub_id === xpubId)
-      )
-      .slice(0, limit)
-      .map((row) => ({ ...row }))
+      .filter((row) => {
+        const outputs = [...this.outputs.values()].filter((output) => output.address === row.id)
+
+        if (!outputs.some((output) => output.kind !== "before_issue")) {
+          return false
+        }
+
+        if (statuses && !statuses.includes(row.status)) {
+          return false
+        }
+
+        if (!q && !sessions.length) {
+          return true
+        }
+
+        return (
+          has(row.id) ||
+          has(row.txid) ||
+          has(row.session_id) ||
+          has(row.idempotency_key) ||
+          outputs.some((output) => has(output.txid)) ||
+          sessions.includes(row.session_id ?? "") ||
+          sessions.includes(row.idempotency_key ?? "")
+        )
+      })
+      .sort((a, b) => b.issued_at - a.issued_at || (a.id < b.id ? -1 : 1))
+  }
+
+  async listReceivedAddresses(filter: ReceivedFilter & { offset?: number; limit?: number }) {
+    const all = this.received(filter)
+    const page =
+      filter.limit === undefined
+        ? all
+        : all.slice(filter.offset ?? 0, (filter.offset ?? 0) + filter.limit)
+
+    return page.map((row) => ({ ...row, updated_at: row.last_checked_at ?? row.issued_at }))
+  }
+
+  async countReceivedAddresses(filter: ReceivedFilter) {
+    return this.received(filter).length
   }
 
   async addressesById(addresses: string[]) {
@@ -207,20 +258,39 @@ export class MemoryStore implements BsvStore {
     }
   }
 
-  async claimAlert(key: string) {
+  async claimAlert(key: string, value: string | null = null) {
     const id = `alert:${key}`
 
     if (this.windows.has(id)) {
       return false
     }
 
-    this.windows.set(id, { id, used: 0, until: null, value: null })
+    this.windows.set(id, { id, used: 0, until: null, value })
 
     return true
   }
 
   async clearAlert(key: string) {
     this.windows.delete(`alert:${key}`)
+  }
+
+  async hasAlert(prefix: string) {
+    return [...this.windows.keys()].some((id) => id.startsWith(`alert:${prefix}`))
+  }
+
+  async pendingAlerts(): Promise<StoredAlert[]> {
+    return [...this.windows.values()]
+      .filter((window) => window.id.startsWith("alert:") && window.value?.startsWith(PENDING_ALERT))
+      .sort((a, b) => (a.id < b.id ? -1 : 1))
+      .map((window) => ({ key: window.id.slice("alert:".length), value: window.value! }))
+  }
+
+  async markAlert(key: string, value: string) {
+    const window = this.windows.get(`alert:${key}`)
+
+    if (window) {
+      window.value = value
+    }
   }
 
   async reserve(id: string, limit: number, expiresAt: number) {

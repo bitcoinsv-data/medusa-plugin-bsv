@@ -25,8 +25,8 @@ const verdict = (list: OperatorFact[], outputs = [output], limits = settings) =>
   captureVerdict(outputs, facts(...list), SCRIPT, limits)
 
 describe("captureVerdict", () => {
-  it("passes when two operators agree on the output and the block", () => {
-    const result = verdict([answer("whatsonchain"), answer("bananablocks")])
+  it("passes on one answer with our script, our amount and enough confirmations", () => {
+    const result = verdict([answer("whatsonchain")])
 
     expect(result).toEqual({
       ok: true,
@@ -37,10 +37,25 @@ describe("captureVerdict", () => {
     })
   })
 
-  it("reports an output two operators both list in no block", () => {
+  it("holds on one answer with fewer confirmations than required, and follows its height", () => {
+    const result = verdict([answer("bitails", { confirmations: 1 })])
+
+    expect(result.ok).toBe(false)
+    expect(result.passed.size).toBe(0)
+    expect(result.heights.get("tx1:0")).toBe(500)
+  })
+
+  it("holds on an answer that gives no confirmations", () => {
+    expect(verdict([answer("whatsonchain", { confirmations: undefined })]).ok).toBe(false)
+  })
+
+  it("passes at one confirmation when the setting is 1", () => {
+    expect(verdict([answer("whatsonchain", { confirmations: 1 })], [output], { confirmations: 1 }).ok).toBe(true)
+  })
+
+  it("reports an output the answer lists in no block", () => {
     const result = verdict([
       answer("whatsonchain", { height: null, blockHash: undefined, confirmations: undefined }),
-      answer("bananablocks", { height: null, blockHash: undefined, confirmations: undefined }),
     ])
 
     expect(result.ok).toBe(false)
@@ -48,120 +63,46 @@ describe("captureVerdict", () => {
     expect(result.heights.size).toBe(0)
   })
 
-  it("does not report it when only one operator says unconfirmed", () => {
-    const result = verdict([
-      answer("whatsonchain", { height: null, blockHash: undefined, confirmations: undefined }),
-      answer("bananablocks"),
-    ])
-
-    expect(result.unconfirmed.size).toBe(0)
-  })
-
-  it("does not pass on one operator", () => {
-    const result = verdict([answer("whatsonchain")])
+  it("does not pass with no answer at all, and marks the output unlisted", () => {
+    const result = captureVerdict([output], new Map(), SCRIPT, settings)
 
     expect(result.ok).toBe(false)
-    expect(result.heights.size).toBe(0)
+    expect(result.unlisted).toEqual(new Set(["tx1:0"]))
   })
 
-  it("does not pass with no answer at all", () => {
-    expect(captureVerdict([output], new Map(), SCRIPT, settings).ok).toBe(false)
+  it("holds when the answer lists the transaction with another amount, script or output number", () => {
+    for (const vouts of [
+      [{ n: 0, satoshis: 99_999, script: SCRIPT }],
+      [{ n: 0, satoshis: 100_000, script: OTHER_SCRIPT }],
+      [{ n: 1, satoshis: 100_000, script: SCRIPT }],
+    ]) {
+      const result = verdict([answer("whatsonchain", { vouts })])
+
+      expect(result.ok).toBe(false)
+      expect(result.passed.size).toBe(0)
+      expect(result.unlisted.size).toBe(0)
+    }
   })
 
-  it("never counts the same operator twice, so a copy of one answer is not a second opinion", () => {
-    // One reading listed twice, as a shared transaction cache would give it.
-    const result = verdict([answer("whatsonchain"), answer("whatsonchain")])
+  it("decides on the first answer: a later one never overrules it", () => {
+    const wrong = answer("whatsonchain", { vouts: [{ n: 0, satoshis: 99_999, script: SCRIPT }] })
 
-    expect(result.ok).toBe(false)
+    expect(verdict([wrong, answer("bananablocks")]).ok).toBe(false)
+    expect(verdict([answer("whatsonchain"), answer("bananablocks", { confirmations: 0 })]).ok).toBe(true)
   })
 
-  it("does not pass when the operators give different heights", () => {
-    const result = verdict([
-      answer("whatsonchain"),
-      answer("bananablocks", { height: 499, blockHash: "hash499" }),
-    ])
-
-    expect(result.ok).toBe(false)
-    expect(result.heights.size).toBe(0)
-  })
-
-  it("does not pass when the block hashes differ at the same height", () => {
-    const result = verdict([answer("whatsonchain"), answer("bitails", { blockHash: "other" })])
-
-    expect(result.ok).toBe(false)
-    expect(result.heights.size).toBe(0)
-  })
-
-  it("passes when one operator gives no block hash and the other does", () => {
-    expect(verdict([answer("whatsonchain"), answer("bitails", { blockHash: undefined })]).ok).toBe(true)
-  })
-
-  it("does not pass when an operator has another script at that output", () => {
-    const result = verdict([
-      answer("whatsonchain"),
-      answer("bananablocks", { vouts: [{ n: 0, satoshis: 100_000, script: OTHER_SCRIPT }] }),
-    ])
-
-    expect(result.ok).toBe(false)
-  })
-
-  it("does not pass when an operator has other satoshis at that output", () => {
-    const result = verdict([
-      answer("whatsonchain"),
-      answer("bananablocks", { vouts: [{ n: 0, satoshis: 99_999, script: SCRIPT }] }),
-    ])
-
-    expect(result.ok).toBe(false)
-  })
-
-  it("does not pass when an operator does not list that output number", () => {
-    const result = verdict([
-      answer("whatsonchain"),
-      answer("bananablocks", { vouts: [{ n: 1, satoshis: 100_000, script: SCRIPT }] }),
-    ])
-
-    expect(result.ok).toBe(false)
-  })
-
-  it("does not pass when the second operator has it unconfirmed", () => {
-    const result = verdict([
-      answer("whatsonchain"),
-      answer("bananablocks", { height: null, blockHash: undefined, confirmations: 0 }),
-    ])
-
-    expect(result.ok).toBe(false)
-  })
-
-  it("does not pass when an operator's own confirmations are below the setting", () => {
-    const result = verdict([answer("whatsonchain"), answer("bananablocks", { confirmations: 1 })])
-
-    expect(result).toEqual(expect.objectContaining({ ok: false }))
-    // They still agree on the block, so the height is followed.
-    expect(result.heights.get("tx1:0")).toBe(500)
-  })
-
-  it("does not pass when an operator gives no confirmations", () => {
-    expect(verdict([answer("whatsonchain"), answer("bananablocks", { confirmations: undefined })]).ok).toBe(false)
-  })
-
-  it("passes at one confirmation when the setting is 1", () => {
-    const result = verdict(
-      [answer("whatsonchain", { confirmations: 1 }), answer("bitails", { confirmations: 1 })],
-      [output],
-      { confirmations: 1 }
-    )
-
-    expect(result.ok).toBe(true)
-  })
-
-  it("needs every counted output to pass, and each by two operators", () => {
+  it("needs every counted output to pass", () => {
     const second: GateOutput = { id: "tx2:1", txid: "tx2", vout: 1, satoshis: 5_000 }
     const both = new Map<string, OperatorFact[]>([
-      ["tx1", [answer("whatsonchain"), answer("bananablocks")]],
+      ["tx1", [answer("whatsonchain")]],
       [
         "tx2",
         [
-          answer("whatsonchain", { txid: "tx2", vouts: [{ n: 1, satoshis: 5_000, script: SCRIPT }] }),
+          answer("whatsonchain", {
+            txid: "tx2",
+            confirmations: 1,
+            vouts: [{ n: 1, satoshis: 5_000, script: SCRIPT }],
+          }),
         ],
       ],
     ])
@@ -169,13 +110,12 @@ describe("captureVerdict", () => {
     const result = captureVerdict([output, second], both, SCRIPT, settings)
 
     expect(result.ok).toBe(false)
-    // The first transaction's agreed height is still reported.
-    expect(result.heights).toEqual(new Map([["tx1:0", 500]]))
+    expect(result.passed).toEqual(new Set(["tx1:0"]))
+    expect(result.heights).toEqual(new Map([["tx1:0", 500], ["tx2:1", 500]]))
   })
 
-  it("reports a reorg: stored height 500, operators agree on 501", () => {
-    const moved = { height: 501, blockHash: "hash501", confirmations: 1 }
-    const result = verdict([answer("whatsonchain", moved), answer("bananablocks", moved)])
+  it("reports a reorg: stored height 500, the answer says 501", () => {
+    const result = verdict([answer("whatsonchain", { height: 501, blockHash: "hash501", confirmations: 1 })])
 
     expect(result.ok).toBe(false)
     expect(result.heights.get("tx1:0")).toBe(501)
@@ -186,19 +126,17 @@ describe("captureVerdict", () => {
     const tx2 = (operator: OperatorFact["operator"], overrides: Partial<OperatorFact["fact"]> = {}) =>
       answer(operator, { txid: "tx2", vouts: [{ n: 1, satoshis: 5_000, script: SCRIPT }], ...overrides })
 
-    it("marks an output fewer than two services list, and none lists differently, as unlisted", () => {
-      for (const list of [[], [tx2("whatsonchain")], [tx2("electrumr", { height: 700, blockHash: "other" })]]) {
-        const result = captureVerdict(
-          [output, second],
-          new Map([["tx1", [answer("whatsonchain"), answer("bananablocks")]], ["tx2", list]]),
-          SCRIPT,
-          settings
-        )
+    it("marks an output no service answered for as unlisted", () => {
+      const result = captureVerdict(
+        [output, second],
+        new Map([["tx1", [answer("whatsonchain")]], ["tx2", []]]),
+        SCRIPT,
+        settings
+      )
 
-        expect(result.ok).toBe(false)
-        expect(result.passed).toEqual(new Set(["tx1:0"]))
-        expect(result.unlisted).toEqual(new Set(["tx2:1"]))
-      }
+      expect(result.ok).toBe(false)
+      expect(result.passed).toEqual(new Set(["tx1:0"]))
+      expect(result.unlisted).toEqual(new Set(["tx2:1"]))
     })
 
     it("a single answer with another amount, script or number is a disagreement, not unlisted", () => {
@@ -209,7 +147,7 @@ describe("captureVerdict", () => {
       ]) {
         const result = captureVerdict(
           [output, second],
-          new Map([["tx1", [answer("whatsonchain"), answer("bananablocks")]], ["tx2", [tx2("whatsonchain", { vouts })]]]),
+          new Map([["tx1", [answer("whatsonchain")]], ["tx2", [tx2("whatsonchain", { vouts })]]]),
           SCRIPT,
           settings
         )
@@ -218,68 +156,5 @@ describe("captureVerdict", () => {
         expect(result.ok).toBe(false)
       }
     })
-
-    it("a disagreement on one output is reported before a missing service on another", () => {
-      const result = captureVerdict(
-        [second, output],
-        new Map([
-          ["tx1", [answer("whatsonchain"), answer("bananablocks", { height: 499, blockHash: "hash499" })]],
-          ["tx2", []],
-        ]),
-        SCRIPT,
-        settings
-      )
-
-      expect(result.ok).toBe(false)
-      expect(result.unlisted).toEqual(new Set(["tx2:1"]))
-      expect(result.passed.size).toBe(0)
-    })
-  })
-
-  describe("with 0 confirmations", () => {
-    const mempool = (operator: OperatorFact["operator"]) =>
-      answer(operator, { height: null, blockHash: undefined, confirmations: undefined })
-
-    it("passes when two operators list the payment with our script and amount, in no block", () => {
-      const result = verdict([mempool("whatsonchain"), mempool("bananablocks")], [output], { confirmations: 0 })
-
-      expect(result.ok).toBe(true)
-      expect([...result.passed]).toEqual(["tx1:0"])
-    })
-
-    it("passes when one operator has it in a block and the other in the mempool", () => {
-      expect(verdict([answer("whatsonchain"), mempool("bananablocks")], [output], { confirmations: 0 }).ok).toBe(true)
-    })
-
-    it("does not pass on one operator", () => {
-      expect(verdict([mempool("whatsonchain")], [output], { confirmations: 0 }).ok).toBe(false)
-    })
-
-    it("does not pass when the operators name two different blocks", () => {
-      const result = verdict(
-        [answer("whatsonchain"), answer("bananablocks", { height: 499, blockHash: "hash499" })],
-        [output],
-        { confirmations: 0 }
-      )
-
-      expect(result.ok).toBe(false)
-    })
-
-    it("does not pass when an operator lists another amount", () => {
-      const result = verdict(
-        [mempool("whatsonchain"), answer("bananablocks", { vouts: [{ n: 0, satoshis: 99_999, script: SCRIPT }] })],
-        [output],
-        { confirmations: 0 }
-      )
-
-      expect(result.ok).toBe(false)
-    })
-  })
-
-  it("passes with three operators only when all three agree", () => {
-    expect(verdict([answer("whatsonchain"), answer("bananablocks"), answer("bitails")]).ok).toBe(true)
-    expect(
-      verdict([answer("whatsonchain"), answer("bananablocks"), answer("bitails", { height: 498 })]).ok
-    ).toBe(false)
   })
 })

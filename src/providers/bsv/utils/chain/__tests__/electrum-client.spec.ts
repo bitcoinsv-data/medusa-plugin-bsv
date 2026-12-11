@@ -316,7 +316,7 @@ describe("electrumUrlProblem", () => {
     expect(electrumUrlProblem("https://sv2.satoshi.io")).toMatch(/wss:\/\//)
     expect(electrumUrlProblem("tcp://sv2.satoshi.io:50001")).toMatch(/wss:\/\//)
     expect(electrumUrlProblem("not a url")).toMatch(/web address/)
-    expect(electrumUrlProblem(42)).toMatch(/text/)
+    expect(electrumUrlProblem(42)).toBe("must be a string")
   })
 
   it("is enforced by the client itself", () => {

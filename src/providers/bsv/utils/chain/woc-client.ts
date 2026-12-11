@@ -340,7 +340,7 @@ export class WocClient implements ChainService {
    * gate. This never reads or writes the transaction cache: a second opinion
    * that came from the first one's cache would be a copy.
    */
-  async readTransactions(txids: string[], notFound?: Set<string>): Promise<TxFact[]> {
+  async readTransactions(txids: string[]): Promise<TxFact[]> {
     const facts: TxFact[] = []
 
     for (let start = 0; start < txids.length; start += BULK) {
@@ -366,29 +366,13 @@ export class WocClient implements ChainService {
         for (const txid of chunk) {
           const { status, body } = await this.call(`/tx/hash/${txid}`, undefined, [404])
 
-          if (status === 404) {
-            notFound?.add(txid)
-          } else if (body && typeof body === "object") {
+          if (status !== 404 && body && typeof body === "object") {
             records.push(body)
           }
         }
       }
 
       for (const record of records) {
-        const named = record as { txid?: unknown; error?: unknown } | null
-
-        // WhatsOnChain's own word for a transaction nobody has seen.
-        if (
-          typeof named?.txid === "string" &&
-          chunk.includes(named.txid) &&
-          typeof named.error === "string" &&
-          /^(unknown|not found)$/i.test(named.error.trim())
-        ) {
-          notFound?.add(named.txid)
-
-          continue
-        }
-
         const fact = factFrom(record)
 
         if (fact && chunk.includes(fact.txid)) {

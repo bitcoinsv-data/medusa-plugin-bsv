@@ -43,7 +43,8 @@ const BsvPaymentAddress = model
     observed_at: model.dateTime().nullable(),
     requote_pending: model.boolean().default(false),
 
-    // Watch of a captured payment until 6 confirmations, and the invalid flag.
+    // Columns of the watch after capture of 1.0.1 to 2.0.0, kept so that no
+    // migration is needed. Nothing reads or writes them.
     last_watch_at: model.dateTime().nullable(),
     watch_done_at: model.dateTime().nullable(),
     missing_reads: model.number().default(0),

@@ -11,14 +11,9 @@ jest.mock("@medusajs/medusa/core-flows", () => ({
   processPaymentWorkflowId: "process-payment-workflow",
 }))
 
-const failures = new Map<string, string>()
-
 jest.mock("../../providers/bsv/core/runtime", () => ({
   bindContainer: jest.fn(),
   sharedStore: () => mockStore.current,
-  recordPlaceFailure: (address: string, error: unknown) =>
-    failures.set(address, error instanceof Error ? error.message : String(error)),
-  clearPlaceFailure: (address: string) => failures.delete(address),
 }))
 
 const buildContainer = ({
@@ -64,16 +59,20 @@ const buildContainer = ({
     }),
   }
 
+  const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn() }
+  const eventBus = { emit: jest.fn(async () => undefined) }
   const container = {
     resolve: (key: string) =>
       ({
         [Modules.PAYMENT]: paymentModule,
         [Modules.WORKFLOW_ENGINE]: workflowEngine,
+        [Modules.EVENT_BUS]: eventBus,
+        logger,
         query,
       })[key],
   }
 
-  return { container, paymentModule, workflowEngine }
+  return { container, paymentModule, workflowEngine, logger, eventBus }
 }
 
 const run = (container: unknown) =>
@@ -172,15 +171,25 @@ describe("bsvPaymentObservedHandler", () => {
     expect(await applied()).toBe(1)
   })
 
-  it("keeps the reason Medusa gave while the order is not placed, and forgets it once it is", async () => {
-    const failing = buildContainer({ action: PaymentActions.SUCCESSFUL, fail: true })
+  it("raises the order-not-placed alert at the first failure, once over two failures", async () => {
+    const first = buildContainer({ action: PaymentActions.PENDING_AUTHORIZATION, fail: true })
+    const second = buildContainer({ action: PaymentActions.PENDING_AUTHORIZATION, fail: true })
 
-    await expect(run(failing.container)).rejects.toThrow(/workflow failed/)
-    expect(failures.get(addressAt(0))).toMatch(/workflow failed/)
+    await mockStore.current!.updateAddress(addressAt(0), { txid: "tx1", session_id: "payses_1" })
+    await expect(run(first.container)).rejects.toThrow(/workflow failed/)
+    await expect(run(second.container)).rejects.toThrow(/workflow failed/)
 
-    await run(buildContainer({ action: PaymentActions.SUCCESSFUL }).container)
-
-    expect(failures.has(addressAt(0))).toBe(false)
+    expect(first.logger.error).toHaveBeenCalledWith(
+      "BSV: payment session payses_1 is paid in the wallet, but Medusa would not complete its cart (workflow failed). It needs attention: the buyer paid."
+    )
+    expect(second.logger.error).not.toHaveBeenCalled()
+    expect(first.eventBus.emit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "bsv.payment.attention",
+        data: expect.objectContaining({ kind: "order_not_placed", provider_id: "bsv_bsv", txid: "tx1" }),
+      })
+    )
+    expect(await mockStore.current!.hasAlert(`order_not_placed:${addressAt(0)}:tx1`)).toBe(true)
   })
 
   it("marks only what was observed when it started as applied", async () => {

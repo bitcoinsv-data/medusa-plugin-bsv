@@ -71,7 +71,7 @@ export interface BsvOptions {
 
   /**
    * Confirmations needed before an order is paid. `1` takes about 10 min, `2`
-   * about 20 min. `0` risks double-spends.
+   * about 20 min. A setting of `0` works as `1`.
    *
    * @defaultValue 2
    */
@@ -136,12 +136,24 @@ export interface BsvOptions {
   priceProviders?: (PriceProviderName | PriceProviderConfig)[]
 
   /**
-   * Days an address with nothing in progress keeps being checked, at a slow
-   * pace, so a late payment is still recorded.
+   * How long an address keeps being read after its quote ran out, it settled
+   * or it was canceled, so a late payment is still recorded. After that no
+   * further payment will be accepted. An address with a payment being
+   * confirmed is always read. From 1 minute (`1/1440`) to `14`; a value
+   * outside this range works as the nearest one.
    *
    * @defaultValue 7
    */
   watchDays?: number
+
+  /**
+   * Payment invalid if transactions fail to confirm this many minutes after
+   * the quote ran out. From `10` to `34560`; a value outside this range works
+   * as the nearest one.
+   *
+   * @defaultValue 1440
+   */
+  monitoringExpiration?: number
 }
 
 /**
@@ -187,12 +199,20 @@ export interface BsvPayment {
  */
 export interface BsvAdminPayment extends BsvPayment {
   canceled: boolean
-  /** True while a captured payment's transaction is no longer found on the chain. */
-  invalid: boolean
+  /** True while a full payment has failed to confirm within the monitoring period. */
+  failed_to_confirm: boolean
+  /** Epoch milliseconds: the end of the quote plus the monitoring period. */
+  monitoring_until: number
+  /** `test` for an address of the BSV test network. */
+  network: "main" | "test"
   /** The outputs counted towards this address. */
   outputs: BsvOutputRef[]
-  /** Money that arrived after the address was settled or canceled. */
-  late_outputs: BsvOutputRef[]
+  /** Money that arrived on this address after it was canceled. */
+  late: BsvOutputRef[]
+  /** True when everything this canceled address received reaches its amount. */
+  late_full: boolean
+  /** Money on this settled address that was not applied to it. */
+  extra: BsvOutputRef[]
 }
 
 /**
@@ -204,13 +224,14 @@ export interface BsvAdminSession {
   fiat_amount: number
   currency_code: string
   paid_fiat: number
+  /** What is still due, not rounded to the currency; negative when more was paid. */
+  due_fiat: number
   required_confirmations: number
   underpaid: boolean
   overpaid: boolean
-  invalid: boolean
+  /** True while a full payment of this session has failed to confirm within the monitoring period. */
+  failed_to_confirm: boolean
   payments: BsvAdminPayment[]
-  /** Money that arrived after an address was settled or canceled, over all the addresses. */
-  late_outputs: BsvOutputRef[]
 }
 
 /**
@@ -235,11 +256,17 @@ export interface BsvPaymentData extends Record<string, unknown> {
   confirmations: number
   required_confirmations: number
   paid_satoshis: number
+  /** Satoshis counted on the active address, confirmed or not. */
+  seen_satoshis: number
   txid: string | null
 
   underpaid?: boolean
   overpaid?: boolean
-  /** True when a captured payment's transaction is no longer found on the chain. */
+  /**
+   * Always false: a captured payment is no longer read by transaction id.
+   *
+   * @deprecated No longer set. It will be removed in a later major version.
+   */
   invalid?: boolean
   /** Set to `Powered by CoinGecko` when CoinGecko gave a price of this session. */
   credits?: string[]

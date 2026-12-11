@@ -3,6 +3,8 @@ import { AdminOrder, DetailWidgetProps } from "@medusajs/framework/types"
 import { Badge, Container, Heading, Text } from "@medusajs/ui"
 import { useEffect, useState } from "react"
 
+import { formatFiat } from "../lib/format-fiat"
+
 type OutputRef = {
   txid: string
   vout: number
@@ -18,17 +20,23 @@ type BsvPayment = {
   paid_satoshis: number
   paid_fiat: number
   payment_status: number
+  monitoring_until: number
+  network: "main" | "test"
+  outputs: OutputRef[]
+  late: OutputRef[]
+  late_full: boolean
+  extra: OutputRef[]
 }
 
 type BsvData = {
   fiat_amount: number
   currency_code: string
   paid_fiat: number
+  due_fiat: number
   overpaid?: boolean
   underpaid?: boolean
-  invalid?: boolean
+  failed_to_confirm?: boolean
   payments: BsvPayment[]
-  late_outputs: OutputRef[]
 }
 
 const IN_PROGRESS = 1
@@ -82,15 +90,17 @@ const BsvPaymentWidget = ({ data: order }: DetailWidgetProps<AdminOrder>) => {
         <Heading level="h2">BSV payment</Heading>
       </div>
       {sessions.map((data, i) => {
-        const money = (amount: number) =>
-          new Intl.NumberFormat(undefined, {
-            style: "currency",
-            currency: data.currency_code.toUpperCase(),
-          }).format(amount)
+        const money = (amount: number) => formatFiat(amount, data.currency_code)
         const payments = data.payments!
         const active = payments[payments.length - 1]
         const confirming = active.payment_status === IN_PROGRESS
+        // Invalid replaces Confirming once the payment failed to confirm.
+        const showConfirming = confirming && !data.failed_to_confirm
         const difference = data.paid_fiat - data.fiat_amount
+        const paidLate = payments.some((payment) => payment.late.length > 0 && payment.late_full)
+        const paidPartial = payments.some((payment) => payment.late.length > 0 && !payment.late_full)
+        const multiple = payments.some((payment) => payment.extra.length > 0)
+        const testnet = payments.some((payment) => payment.network === "test")
 
         return (
           <div key={i} className="flex flex-col gap-y-3 px-6 py-4">
@@ -98,14 +108,9 @@ const BsvPaymentWidget = ({ data: order }: DetailWidgetProps<AdminOrder>) => {
               <Text size="small" weight="plus">
                 Received {money(data.paid_fiat)} of {money(data.fiat_amount)}
               </Text>
-              {confirming && (
+              {showConfirming && (
                 <Badge color="blue" size="2xsmall">
                   Confirming
-                </Badge>
-              )}
-              {data.invalid && (
-                <Badge color="red" size="2xsmall">
-                  Review required
                 </Badge>
               )}
               {data.overpaid && (
@@ -118,28 +123,49 @@ const BsvPaymentWidget = ({ data: order }: DetailWidgetProps<AdminOrder>) => {
                   Underpaid
                 </Badge>
               )}
-              {data.late_outputs.length > 0 && (
+              {paidLate && (
                 <Badge color="orange" size="2xsmall">
                   Paid late
                 </Badge>
               )}
+              {paidPartial && (
+                <Badge color="orange" size="2xsmall">
+                  Paid partial
+                </Badge>
+              )}
+              {multiple && (
+                <Badge color="orange" size="2xsmall">
+                  Multiple payments
+                </Badge>
+              )}
+              {data.failed_to_confirm && (
+                <Badge color="red" size="2xsmall">
+                  Invalid
+                </Badge>
+              )}
+              {testnet && (
+                <Badge color="orange" size="2xsmall" title="Testnet">
+                  TN
+                </Badge>
+              )}
             </div>
-            {confirming && (
+            {showConfirming && (
               <Text size="small" className="text-ui-fg-subtle">
                 A payment was sent and is waiting for confirmations on the BSV
                 network. The order is marked as paid once it confirms; nothing
                 needs to be done.
               </Text>
             )}
-            {data.invalid && (
+            {data.failed_to_confirm && (
               <Text size="small" className="text-ui-fg-subtle">
-                Money that paid this order left the chain: do not ship it until
-                this page shows it paid again.
+                A fully paid invoice did not meet its settlement conditions
+                within the configured monitoring period. Verify the payment
+                independently before changing the status or refunding it.
               </Text>
             )}
             {data.underpaid && !confirming && (
               <Text size="small" className="text-ui-fg-subtle">
-                The customer still owes {money(-difference)}. They can pay it
+                The customer still owes {money(data.due_fiat)}. They can pay it
                 from the checkout page, and the order is marked as paid once it
                 arrives. If they don't, contact them, or cancel the order and
                 send back what they paid from your wallet.
@@ -162,21 +188,31 @@ const BsvPaymentWidget = ({ data: order }: DetailWidgetProps<AdminOrder>) => {
                   {describe(payment, money)}
                   {payment.txid ? ` · txid ${payment.txid}` : ""}
                 </Text>
+                <Text size="xsmall" className="text-ui-fg-subtle">
+                  Monitoring Date: {new Date(payment.monitoring_until).toLocaleString()}
+                </Text>
+                {[...payment.outputs, ...payment.late, ...payment.extra].map((output) => (
+                  <Text
+                    key={`${output.txid}:${output.vout}`}
+                    size="xsmall"
+                    className="text-ui-fg-subtle break-all"
+                  >
+                    {bsv(output.satoshis)} BSV · txid {output.txid}
+                  </Text>
+                ))}
               </div>
             ))}
-            {data.late_outputs.map((output) => (
-              <Text
-                key={`late-${output.txid}:${output.vout}`}
-                size="xsmall"
-                className="text-ui-fg-subtle break-all"
-              >
-                {bsv(output.satoshis)} BSV · txid {output.txid}
-              </Text>
-            ))}
-            {data.late_outputs.length > 0 && (
+            {(paidLate || paidPartial) && (
               <Text size="small" className="text-ui-fg-subtle">
                 Review any late or partial payment before deciding whether to
                 fulfill or refund.
+              </Text>
+            )}
+            {multiple && (
+              <Text size="small" className="text-ui-fg-subtle">
+                More than one payment sent to the same cryptocurrency address
+                associated to a single invoice but not all payments made are
+                successfully applied to the invoice.
               </Text>
             )}
           </div>

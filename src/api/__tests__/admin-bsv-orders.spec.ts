@@ -69,7 +69,7 @@ describe("GET /admin/bsv/orders/:id", () => {
     const { sessions } = json.mock.calls[0][0]
 
     expect(sessions).toHaveLength(1)
-    expect(sessions[0].late_outputs).toEqual([expect.objectContaining({ txid: "txL", satoshis: 5_000 })])
+    expect(sessions[0].payments[0].extra).toEqual([expect.objectContaining({ txid: "txL", satoshis: 5_000 })])
   })
 
   it("returns no sessions for an order that does not exist", async () => {

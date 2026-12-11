@@ -2,13 +2,15 @@
  * A BSV checkout screen, standing in for the storefront that a merchant
  * would build:
  *
- *   - QR code for a bitcoin:ADDRESS?sv&amount=AMOUNT link, "Open in wallet",
- *     and the plain address and amount with copy-to-clipboard buttons
- *   - price lock countdown; on expiry (or the refresh icon) the amount is
- *     re-quoted through the plugin's store route, keeping the address
- *   - the cart is read in one loop, every 3 seconds until a payment is seen
- *     and every 5 seconds after that, waiting longer after a failed read: the
- *     first sighting of a payment switches to the receipt screen, later reads
+ *   - QR code for a bitcoin:ADDRESS?sv&amount=AMOUNT link, with an ADDRESS /
+ *     WITH AMOUNT switch to a QR of the plain address, "Open in wallet", and
+ *     the plain address and amount with copy-to-clipboard buttons
+ *   - price lock countdown; on expiry the amount is re-quoted through the
+ *     plugin's store route, keeping the address. A re-quote that fails
+ *     reloads the page
+ *   - the cart is read in one loop, every 2 seconds until a payment is seen
+ *     and every 30 seconds after that, also after a failed read: the first
+ *     sighting of a payment switches to the receipt screen, later reads
  *     advance the confirmation count
  *   - the receipt shows what was sent (BSV, and fiat at the quoted rate)
  *     against what was due, and any shortfall or excess
@@ -35,6 +37,31 @@
  * Then open http://localhost:8000. The page calls the Store API from the
  * browser, so that origin has to be in the backend's storeCors. A local
  * Medusa allows it by default; a remote one needs it added.
+ *
+ * The fiat formatting follows DisplayFormatter.Currency and
+ * RoundToSignificant of BTCPay Server, under this notice:
+ *
+ * MIT License
+ *
+ * Copyright (c) 2017-2023 btcpayserver
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
  */
 
 const http = require("http")
@@ -53,7 +80,7 @@ async function getPublishableKey() {
     body: JSON.stringify({ email: ADMIN_EMAIL, password: ADMIN_PASSWORD }),
   }).then((r) => r.json())
   if (!auth.token) {
-    throw new Error(`Admin login to ${MEDUSA} failed. Set MEDUSA_URL, ADMIN_EMAIL and ADMIN_PASSWORD.`)
+    throw new Error("Admin login failed. Check ADMIN_EMAIL / ADMIN_PASSWORD.")
   }
 
   const keys = await fetch(`${MEDUSA}/admin/api-keys?type=publishable&limit=1`, {
@@ -121,6 +148,12 @@ const page = (publishableKey) => `<!doctype html>
     color: var(--muted); margin: 0 0 10px;
   }
   .qr-block { display: flex; flex-direction: column; align-items: center; gap: 10px; margin-bottom: 24px; }
+  .qr-switch { display: flex; gap: 6px; }
+  .qr-switch button {
+    border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer;
+    padding: 5px 10px; border-radius: 999px; font-size: 11px; font-weight: 600; letter-spacing: 0.06em;
+  }
+  .qr-switch button.active { background: var(--accent); border-color: var(--accent); color: oklch(15% 0.02 62); }
   #qr { padding: 12px; background: #fff; border-radius: 12px; border: 1px solid var(--line); line-height: 0; }
   #qr img, #qr canvas { display: block; }
   .wallet-link { font-size: 13.5px; color: var(--accent); text-decoration: none; font-weight: 500; }
@@ -149,12 +182,6 @@ const page = (publishableKey) => `<!doctype html>
     display: flex; justify-content: space-between; align-items: center; gap: 12px;
     padding: 12px 24px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--muted);
   }
-  #refresh {
-    border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 4px; line-height: 0;
-  }
-  #refresh:hover { color: var(--ink); }
-  #refresh.spin svg { animation: spin 0.8s linear infinite; }
-  @keyframes spin { to { transform: rotate(360deg); } }
   .receipt { padding: 32px 24px; text-align: center; }
   .receipt .mark { width: 48px; height: 48px; margin: 0 auto 12px; color: var(--ok); }
   .receipt h2 { margin: 0 0 6px; font-size: 19px; letter-spacing: -0.01em; }
@@ -208,6 +235,10 @@ const page = (publishableKey) => `<!doctype html>
       <div class="body">
         <div class="qr-block">
           <p class="section-title">Scan</p>
+          <div class="qr-switch">
+            <button type="button" id="qr-address" aria-label="Show QR Code without value">ADDRESS</button>
+            <button type="button" id="qr-amount" class="active" aria-label="Show QR Code with value">WITH AMOUNT</button>
+          </div>
           <a id="qr-link" href="#" target="_blank" rel="noopener"><div id="qr"></div></a>
           <a id="wallet-link" class="wallet-link" href="#" target="_blank" rel="noopener">Open in wallet</a>
         </div>
@@ -227,10 +258,8 @@ const page = (publishableKey) => `<!doctype html>
           <span class="copied">Copied ${CHECK_ICON}</span>
         </div>
       </div>
-      <p class="credits" id="credits"></p>
       <div class="footer">
         <span>1 BSV = <span id="rate">-</span> <span id="currency"></span>, updates in <span id="time-left">--:--</span> min</span>
-        <button id="refresh" type="button" aria-label="Refresh price">${REFRESH_ICON}</button>
       </div>
     </div>
 
@@ -262,6 +291,7 @@ const page = (publishableKey) => `<!doctype html>
       </div>
     </div>
 
+    <p class="credits" id="credits"></p>
     <div id="error" class="err hidden"></div>
   </div>
 
@@ -284,6 +314,10 @@ const page = (publishableKey) => `<!doctype html>
   let pollRun = 0
   let placedOrder = null
   let payingRemainder = false
+  // The quote deadline the page has already asked a new price for.
+  let requotedFor = null
+  // The QR shows the payment link with the amount until the shopper picks the plain address.
+  let qrWithAmount = true
 
   // ---- Data -------------------------------------------------------------
 
@@ -327,9 +361,18 @@ const page = (publishableKey) => `<!doctype html>
 
   // ---- Payment screen ---------------------------------------------------
 
-  const fiat = (amount) =>
-    Number(amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) +
-    " " + String(session.data.currency_code).toUpperCase()
+  // The currency's decimals, and more when rounding to them would move the
+  // amount by 1% or more, so a small amount never shows as zero:
+  // a remainder of 0.004 USD shows as 0.004 USD, not 0.00 USD.
+  const fiat = (amount) => {
+    const value = Number(amount)
+    const currency = String(session.data.currency_code).toUpperCase()
+    let digits = new Intl.NumberFormat(undefined, { style: "currency", currency }).resolvedOptions().maximumFractionDigits
+    if (value !== 0) {
+      while (digits < 20 && Math.abs(Number(value.toFixed(digits)) - value) / Math.abs(value) >= 0.01) digits++
+    }
+    return value.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits }) + " " + currency
+  }
 
   const renderPayment = () => {
     const d = session.data
@@ -354,22 +397,45 @@ const page = (publishableKey) => `<!doctype html>
     $("amount").value = amount
     $("rate").textContent = Number(d.bsv_price).toLocaleString()
     $("currency").textContent = currency
-    $("qr-link").href = uri
     $("wallet-link").href = uri
+    // The QR links to the payment link in both modes; only the picture follows the switch.
+    $("qr-link").href = uri
 
-    $("qr").innerHTML = ""
-    qr = new QRCode($("qr"), { text: uri, width: 160, height: 160, correctLevel: QRCode.CorrectLevel.M })
-
+    renderQr()
     startTimer(d.price_locked_until)
   }
 
+  // The QR follows the switch: the payment link with the amount, or the plain address.
+  const renderQr = () => {
+    const d = session.data
+    const text = qrWithAmount ? d.payment_uri : d.address
+
+    $("qr-amount").classList.toggle("active", qrWithAmount)
+    $("qr-address").classList.toggle("active", !qrWithAmount)
+    $("qr").innerHTML = ""
+    qr = new QRCode($("qr"), { text, width: 160, height: 160, correctLevel: QRCode.CorrectLevel.M })
+  }
+
+  $("qr-address").addEventListener("click", () => {
+    qrWithAmount = false
+    renderQr()
+  })
+
+  $("qr-amount").addEventListener("click", () => {
+    qrWithAmount = true
+    renderQr()
+  })
+
+  // At 00:00 the amount is re-quoted once per quote deadline: a re-quote that
+  // returns the same deadline (the server kept the quote) does not start another.
   const startTimer = (until) => {
     clearInterval(timer)
     const tick = async () => {
       const left = Math.max(Math.floor((until - Date.now()) / 1000), 0)
       $("time-left").textContent =
         String(Math.floor(left / 60)).padStart(2, "0") + ":" + String(left % 60).padStart(2, "0")
-      if (left <= 0) {
+      if (left <= 0 && requotedFor !== until) {
+        requotedFor = until
         clearInterval(timer)
         await refresh()
       }
@@ -378,18 +444,13 @@ const page = (publishableKey) => `<!doctype html>
     timer = setInterval(tick, 1000)
   }
 
+  // A failed re-quote reloads the page, so no expired amount stays on screen.
   const refresh = async () => {
-    const button = $("refresh")
-    button.classList.add("spin")
-    button.disabled = true
     try {
       await requote()
       renderPayment()
-    } catch (error) {
-      showError(error.message)
-    } finally {
-      button.classList.remove("spin")
-      button.disabled = false
+    } catch {
+      location.reload()
     }
   }
 
@@ -488,22 +549,31 @@ const page = (publishableKey) => `<!doctype html>
 
   // ---- Polling ----------------------------------------------------------
 
+  // What was sent: settled, what the address was paid; seen, what was counted
+  // on it so far, so a short payment shows at once.
+  const sentSatoshis = (d) =>
+    d.payment_status === 2
+      ? d.paid_satoshis
+      : d.payment_status === 1
+      ? d.seen_satoshis ?? d.expected_satoshis
+      : d.expected_satoshis
+
   // The server watches the chain; the page only reads the cart, one read at a
-  // time: every 3 seconds until a payment is seen, then every 5 seconds, and
-  // longer (2, 4, then 6 seconds at most) after a failed read.
+  // time: every 2 seconds until a payment is seen, then every 30 seconds.
+  // A failed read keeps the same interval.
   const startPolling = () => {
     clearTimeout(pollTimer)
     const run = ++pollRun
-    let failures = 0
+    let seen = false
 
     const poll = async () => {
-      let seen = false
       let stop = false
       try {
         await fetchCart()
         session = findSession()
         const d = session.data
-        FINAL_CONFIRMATIONS = d.required_confirmations ?? 2
+        // Never "Transaction confirmed" before a block, even for a session saved with 0.
+        FINAL_CONFIRMATIONS = Math.max(1, d.required_confirmations ?? 2)
         if (d.payment_status !== 0) payingRemainder = false
         seen = d.payment_status !== 0 || (Boolean(cart.completed_at) && !payingRemainder)
         if (seen) {
@@ -511,7 +581,7 @@ const page = (publishableKey) => `<!doctype html>
           await showReceipt({
             txid: d.txid,
             status: d.confirmations,
-            value: d.payment_status === 2 ? d.paid_satoshis : d.expected_satoshis,
+            value: sentSatoshis(d),
           })
         }
         if (cart.completed_at && !d.underpaid && !placedOrder) {
@@ -524,13 +594,11 @@ const page = (publishableKey) => `<!doctype html>
           }
         }
         if (placedOrder && d.payment_status === 2 && !d.underpaid) stop = true
-        failures = 0
       } catch {
-        failures += 1
+        // Read again at the same interval.
       }
       if (stop || run !== pollRun) return
-      const wait = failures ? Math.min(2 ** failures, 6) * 1000 : seen ? 5000 : 3000
-      pollTimer = setTimeout(poll, wait)
+      pollTimer = setTimeout(poll, seen ? 30000 : 2000)
     }
 
     poll()
@@ -569,8 +637,6 @@ const page = (publishableKey) => `<!doctype html>
     })
   })
 
-  $("refresh").addEventListener("click", refresh)
-
   // ---- Boot -------------------------------------------------------------
 
   const showError = (message) => {
@@ -587,10 +653,11 @@ const page = (publishableKey) => `<!doctype html>
       // Reloaded after paying: show the receipt from the stored session data.
       const d = session.data
       if (cart.completed_at || d.payment_status !== 0) {
+        FINAL_CONFIRMATIONS = Math.max(1, d.required_confirmations ?? 2)
         await showReceipt({
           txid: d.txid,
           status: d.confirmations,
-          value: d.payment_status === 2 ? d.paid_satoshis : d.expected_satoshis,
+          value: sentSatoshis(d),
         })
         startPolling()
         return
@@ -610,8 +677,6 @@ const COPY_ICON =
   '<svg width="18" height="20" viewBox="0 0 22 24" fill="none" aria-hidden="true"><path d="M15.5 1H3.5C2.4 1 1.5 1.9 1.5 3V17H3.5V3H15.5V1ZM18.5 5H7.5C6.4 5 5.5 5.9 5.5 7V21C5.5 22.1 6.4 23 7.5 23H18.5C19.6 23 20.5 22.1 20.5 21V7C20.5 5.9 19.6 5 18.5 5ZM18.5 21H7.5V7H18.5V21Z" fill="currentColor"/></svg>'
 const CHECK_ICON =
   '<svg width="18" height="18" viewBox="0 0 28 28" fill="none" aria-hidden="true"><path d="M4.05 14a9.86 9.86 0 1 1 19.71 0 9.86 9.86 0 0 1-19.71 0Z" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.52 14l3.29 3.29 5.47-5.48" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
-const REFRESH_ICON =
-  '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M20 4v5h-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 const MARK_ICON =
   '<svg width="48" height="48" viewBox="0 0 28 28" fill="none" aria-hidden="true"><path d="M4.05 14a9.86 9.86 0 1 1 19.71 0 9.86 9.86 0 0 1-19.71 0Z" stroke="currentColor" stroke-width="1.6"/><path d="M9.52 14l3.29 3.29 5.47-5.48" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 

@@ -536,7 +536,7 @@ describe("WhatsOnChain and Bitails rate rules", () => {
   })
 })
 
-describe("confirmTransactions, the second opinion for the capture gate", () => {
+describe("confirmTransactions, the read for the capture gate", () => {
   const txid = "aa".repeat(32)
   const mined = (extra: any = {}) => ({
     ...tx(txid, [{ n: 0, sats: 1000, script: A1_SCRIPT }]),
@@ -554,7 +554,7 @@ describe("confirmTransactions, the second opinion for the capture gate", () => {
     ...extra,
   })
 
-  it("asks WhatsOnChain and BananaBlocks separately, even for a transaction the sweep already read", async () => {
+  it("asks the first service again, even for a transaction the sweep already read, and stops at its answer", async () => {
     const { fetch, calls } = mockFetch({
       [`${WOC}/addresses/history/all`]: () => ({ body: [history(A1, [{ tx_hash: txid, height: 700 }])] }),
       [`${WOC}/txs`]: () => ({ body: [mined()] }),
@@ -574,9 +574,9 @@ describe("confirmTransactions, the second opinion for the capture gate", () => {
 
     const result = await r.confirmTransactions([txid])
 
-    // Both services were read again, each by its own call: the cache gave nothing.
-    expect(calls.map((call) => call.url)).toEqual([`${WOC}/txs`, `${BB}/bsv/main/txs`])
-    expect(result.get(txid)!.map((item) => item.operator)).toEqual(["whatsonchain", "bananablocks"])
+    // The first service was read again by its own call: the cache gave nothing.
+    expect(calls.map((call) => call.url)).toEqual([`${WOC}/txs`])
+    expect(result.get(txid)!.map((item) => item.operator)).toEqual(["whatsonchain"])
     expect(result.get(txid)![0].fact).toEqual({
       txid,
       height: 700,
@@ -584,10 +584,9 @@ describe("confirmTransactions, the second opinion for the capture gate", () => {
       confirmations: 3,
       vouts: [{ n: 0, satoshis: 1000, script: A1_SCRIPT }],
     })
-    expect(result.get(txid)![1].fact.confirmations).toBe(4)
   })
 
-  it("stops once two operators answered and does not ask the third", async () => {
+  it("stops once one service answered and asks no other", async () => {
     const { fetch, calls } = mockFetch({
       [`${WOC}/txs`]: () => ({ body: [mined()] }),
       [`${BB}/bsv/main/txs`]: () => ({ body: [mined()] }),
@@ -597,8 +596,46 @@ describe("confirmTransactions, the second opinion for the capture gate", () => {
 
     const result = await r.confirmTransactions([txid])
 
-    expect(result.get(txid)).toHaveLength(2)
-    expect(calls.some((call) => call.url.startsWith(BITAILS))).toBe(false)
+    expect(result.get(txid)).toHaveLength(1)
+    expect(calls.map((call) => call.url)).toEqual([`${WOC}/txs`])
+  })
+
+  it("asks the second service when the first leaves the transaction out of its answer, and takes its answer", async () => {
+    const { fetch, calls } = mockFetch({
+      [`${WOC}/txs`]: () => ({ body: [] }),
+      [`${BB}/bsv/main/txs`]: () => ({ body: [mined({ confirmations: 4 })] }),
+    })
+    const { reader: r } = reader({
+      providers: [
+        { name: "whatsonchain", baseUrl: WOC },
+        { name: "bananablocks", baseUrl: BB },
+      ],
+      fetch,
+    })
+
+    const result = await r.confirmTransactions([txid])
+
+    expect(calls.map((call) => call.url)).toEqual([`${WOC}/txs`, `${BB}/bsv/main/txs`])
+    expect(result.get(txid)!.map((item) => item.operator)).toEqual(["bananablocks"])
+    expect(result.get(txid)![0].fact.confirmations).toBe(4)
+  })
+
+  it("asks the second service when the first says not found", async () => {
+    const { fetch } = mockFetch({
+      [`${BITAILS}/tx/`]: () => ({ status: 404 }),
+      [`${WOC}/txs`]: () => ({ body: [mined()] }),
+    })
+    const { reader: r } = reader({
+      providers: [
+        { name: "bitails", baseUrl: BITAILS },
+        { name: "whatsonchain", baseUrl: WOC },
+      ],
+      fetch,
+    })
+
+    const result = await r.confirmTransactions([txid])
+
+    expect(result.get(txid)!.map((item) => item.operator)).toEqual(["whatsonchain"])
   })
 
   it("does not count one host twice when two entries point at it", async () => {
@@ -619,7 +656,7 @@ describe("confirmTransactions, the second opinion for the capture gate", () => {
     expect(result.get(txid)).toHaveLength(1)
   })
 
-  it("goes on to Bitails when one service fails, reading its parsed transaction", async () => {
+  it("asks the second service when the first fails, and its answer decides", async () => {
     const { fetch, calls } = mockFetch({
       [`${WOC}/txs`]: () => ({ status: 500 }),
       [`${BB}/bsv/main/txs`]: () => ({ body: [mined()] }),
@@ -629,9 +666,23 @@ describe("confirmTransactions, the second opinion for the capture gate", () => {
 
     const result = await r.confirmTransactions([txid])
 
-    expect(result.get(txid)!.map((item) => item.operator)).toEqual(["bananablocks", "bitails"])
+    expect(result.get(txid)!.map((item) => item.operator)).toEqual(["bananablocks"])
+    expect(calls.some((call) => call.url.startsWith(BITAILS))).toBe(false)
+  })
+
+  it("goes on to Bitails when the others fail, reading its parsed transaction", async () => {
+    const { fetch, calls } = mockFetch({
+      [`${WOC}/txs`]: () => ({ status: 500 }),
+      [`${BB}/bsv/main`]: () => ({ status: 502 }),
+      [`${BITAILS}/tx/`]: () => ({ body: bitailsTx() }),
+    })
+    const { reader: r } = reader({ providers: [...all3], fetch })
+
+    const result = await r.confirmTransactions([txid])
+
+    expect(result.get(txid)!.map((item) => item.operator)).toEqual(["bitails"])
     expect(calls.at(-1)!.url).toBe(`${BITAILS}/tx/${txid}`)
-    expect(result.get(txid)![1].fact).toEqual({
+    expect(result.get(txid)![0].fact).toEqual({
       txid,
       height: 700,
       blockHash: "bb".repeat(32),
@@ -712,7 +763,7 @@ describe("confirmTransactions, the second opinion for the capture gate", () => {
     const result = await r.confirmTransactions([txid])
 
     expect(calls[0].url).toBe(`${BITAILS}/tx/${txid}`)
-    expect(result.get(txid)!.map((item) => item.operator)).toEqual(["whatsonchain", "bananablocks"])
+    expect(result.get(txid)!.map((item) => item.operator)).toEqual(["whatsonchain"])
   })
 
   it("counts the services that answered without a transaction, not those that failed", async () => {

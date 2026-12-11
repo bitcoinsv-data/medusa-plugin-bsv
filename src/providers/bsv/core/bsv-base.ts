@@ -43,7 +43,7 @@ import {
 } from "../types"
 import {
   deriveAddress,
-  fiatToSatoshis,
+  dueSatoshis,
   isP2pkhAddress,
   minimumAcceptedSatoshis,
   ParsedXpub,
@@ -52,11 +52,19 @@ import {
 } from "../utils"
 import { ChainReader, HistoryAnswer } from "../utils/chain/reader"
 import { PriceUnavailableError, RateClient } from "../utils/rates"
-import { IDLE_CHECK_MS } from "./checker"
-import { isOver, isShort, roundFiat, tipWindowId } from "./ledger"
+import { idleCheckAt } from "./checker"
+import { dueFiat, isOver, isShort, roundFiat, tipWindowId } from "./ledger"
 import { raiseAlert } from "./alerts"
 import { appContainer, bindContainer, sharedStore } from "./runtime"
-import { bsvProviders, deprecationWarning, Settings, settingsFor, validateOptions } from "./settings"
+import {
+  bsvProviders,
+  deprecationWarning,
+  priceLimits,
+  priceLimitsWarning,
+  Settings,
+  settingsFor,
+  validateOptions,
+} from "./settings"
 
 /**
  * Payment session statuses a webhook can still move forward, used to narrow
@@ -118,8 +126,20 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
   protected reader_?: ChainReader
   protected rates_?: RateClient
 
+  /** Whether the ignored price limits were reported in this process. */
+  private static hasWarnedPriceLimits = false
+
   static validateOptions(options: BsvOptions): void {
     validateOptions(options)
+
+    // A setting that cannot work but is not fatal: one warning at load, and
+    // the start goes on.
+    const ignored = priceLimitsWarning(options)
+
+    if (ignored && !BsvBase.hasWarnedPriceLimits) {
+      BsvBase.hasWarnedPriceLimits = true
+      console.warn(ignored)
+    }
   }
 
   protected constructor(container: InjectedDependencies, options: BsvOptions) {
@@ -179,6 +199,8 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       providers: this.options_.priceProviders,
       store: this.store,
       logger: this.logger_,
+      // A service read for prices too counts against its one limit.
+      limits: priceLimits(this.options_),
     })
 
     return this.rates_
@@ -193,7 +215,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     if (!this.rates.quotes(currency_code)) {
       throw new MedusaError(
         MedusaError.Types.NOT_ALLOWED,
-        `BSV cannot be priced in ${currency_code.toUpperCase()}. Use a region in ${this.rates.currencies.join(", ")}.`
+        `The price feeds do not quote ${currency_code.toUpperCase()}, so BSV cannot price an amount in it. Supported currencies: ${this.rates.currencies.join(", ")}`
       )
     }
 
@@ -202,7 +224,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     if (!(fiatAmount > 0)) {
       throw new MedusaError(
         MedusaError.Types.INVALID_DATA,
-        "A BSV payment needs an order total above zero"
+        `Payment amount must be greater than 0, got ${String(amount)} ${currency_code.toUpperCase()}`
       )
     }
 
@@ -214,7 +236,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     if (!key) {
       throw new MedusaError(
         MedusaError.Types.UNEXPECTED_STATE,
-        "The BSV payment needs the payment session id, which was not passed"
+        "BSV requires a Medusa payment session ID."
       )
     }
 
@@ -254,10 +276,11 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     const totalChanged =
       fiatAmount !== loaded.data.fiat_amount ||
       currency_code.toLowerCase() !== active.currency_code.toLowerCase()
-    const outstanding = roundFiat(
-      fiatAmount - sumPaidFiat(rows, currency_code),
-      currency_code
-    )
+    // What is still due, with each address' payment valued at the rate it was
+    // quoted at and nothing rounded to the currency: the amount due stays
+    // exact and only the coin amount is rounded, up. A shortfall
+    // smaller than the currency's smallest unit still gets a remainder.
+    const outstanding = dueFiat(fiatAmount, rows)
 
     if (active.status === "new" && !active.canceled_at) {
       const quoteExpired = active.price_locked_until <= Date.now()
@@ -277,7 +300,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
 
     return {
       data: rebuilt.data,
-      status: this.getStatusFor_(rebuilt.data, rebuilt.counted),
+      status: this.getStatusFor_(rebuilt.data),
     }
   }
 
@@ -300,9 +323,9 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
   }
 
   async getPaymentStatus(input: GetPaymentStatusInput): Promise<GetPaymentStatusOutput> {
-    const { data, counted } = await this.sessionData_(this.requireKey_(input))
+    const { data } = await this.sessionData_(this.requireKey_(input))
 
-    return { data, status: this.getStatusFor_(data, counted) }
+    return { data, status: this.getStatusFor_(data) }
   }
 
   async retrievePayment(input: RetrievePaymentInput): Promise<RetrievePaymentOutput> {
@@ -429,12 +452,17 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
         continue
       }
 
+      const watchUntil = Math.max(row.watch_until, now + this.settings_.watchDays * DAY_MS)
+
       await this.store.updateAddress(row.id, {
         canceled_at: now,
         status: "canceled",
-        // Watched at the idle pace for the rest of the watch window.
-        next_check_at: now + IDLE_CHECK_MS,
-        watch_until: Math.max(row.watch_until, now + this.settings_.watchDays * DAY_MS),
+        // Read once an hour for the rest of the watch window.
+        next_check_at: idleCheckAt(
+          { issued_at: row.issued_at, watch_until: watchUntil, status: "canceled", canceled_at: now },
+          now
+        ),
+        watch_until: watchUntil,
       })
     }
 
@@ -464,7 +492,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
 
     const row = await this.store.getAddress(address)
 
-    if (!row || row.xpub_id !== this.xpub_.id) {
+    if (!row || (row.xpub_id !== this.xpub_.id && !(await this.issuedHere_(row.xpub_id)))) {
       this.logger_.warn(
         `Received a BSV payment event for ${address}, which is not an address of this store.`
       )
@@ -477,7 +505,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       return { action: PaymentActions.NOT_SUPPORTED }
     }
 
-    const { data: updated, rows, counted } = await this.sessionData_(row.idempotency_key)
+    const { data: updated } = await this.sessionData_(row.idempotency_key)
 
     // Only the action and the session id travel back to the payment module, so
     // what was seen is written to the session here. Without it, the
@@ -485,15 +513,13 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     // this payment.
     await this.persistSessionData_(sessionId, updated)
 
-    const current = rows.find((item) => item.id === row.id) ?? row
-
     const webhookData = {
       session_id: sessionId,
       amount: updated.fiat_amount,
     }
 
     // PENDING_AUTHORIZATION places the order; PENDING (nothing seen) does not.
-    switch (this.getStatusFor_(updated, counted)) {
+    switch (this.getStatusFor_(updated)) {
       case PaymentSessionStatus.CAPTURED:
         return { action: PaymentActions.SUCCESSFUL, data: webhookData }
       case PaymentSessionStatus.AUTHORIZED:
@@ -506,34 +532,41 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
   }
 
   /**
-   * The address-to-session link is trusted once exactly one open session
-   * carries the address in the data this provider returned for it, and that
-   * session is the one the address was handed out for.
+   * The link made when the address was handed out decides, so an address
+   * stays with the session it was made for: the payment session the
+   * address was handed out for is credited when it is one of the open
+   * sessions that carry the address, whatever other sessions carry it.
    */
   protected async confirmSession_(row: AddressRow): Promise<string | undefined> {
     if (row.session_id) {
       return row.session_id
     }
 
+    if (!row.idempotency_key) {
+      return undefined
+    }
+
     const sessions = await this.findSessionsByAddress_(row.id)
+    const issuing = sessions.find((session) => session.id === row.idempotency_key)
 
-    if (sessions.length !== 1) {
-      this.logger_.error(
-        `BSV address ${row.id} is claimed by ${sessions.length} open payment sessions. Nothing was recorded for it.`
-      )
+    if (!issuing) {
       return undefined
     }
 
-    if (row.idempotency_key && sessions[0].id !== row.idempotency_key) {
-      this.logger_.error(
-        `BSV address ${row.id} was handed out for another payment session than the one that carries it. Nothing was recorded for it.`
-      )
-      return undefined
-    }
+    await this.store.updateAddress(row.id, { session_id: issuing.id })
 
-    await this.store.updateAddress(row.id, { session_id: sessions[0].id })
+    return issuing.id
+  }
 
-    return sessions[0].id
+  /**
+   * Whether an address of an earlier key was handed out by this provider:
+   * the check job keeps the provider of each key in the window row
+   * `issuer:<key>`.
+   */
+  protected async issuedHere_(xpubId: string): Promise<boolean> {
+    const issuer = await this.store.getWindow(`issuer:${xpubId}`)
+
+    return Boolean(issuer?.value) && issuer!.value === this.providerName_()
   }
 
   protected async findSessionsByAddress_(
@@ -663,7 +696,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
           bsv_price: rate.price,
           price_source: rate.source,
           price_time: rate.time,
-          expected_satoshis: fiatToSatoshis(fiatAmount, rate.price),
+          expected_satoshis: dueSatoshis(fiatAmount, rate.price),
           price_locked_until: lockedUntil,
           quote_version: 0,
           status: "new",
@@ -682,10 +715,6 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
           last_emitted_at: null,
           observed_at: null,
           requote_pending: false,
-          last_watch_at: null,
-          watch_done_at: null,
-          missing_reads: 0,
-          invalid_at: null,
         }
         let inserted: boolean
 
@@ -765,7 +794,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
         bsv_price: rate.price,
         price_source: rate.source,
         price_time: rate.time,
-        expected_satoshis: fiatToSatoshis(fiatAmount, rate.price),
+        expected_satoshis: dueSatoshis(fiatAmount, rate.price),
         price_locked_until: lockedUntil,
         quote_version: row.quote_version + 1,
         next_check_at: now,
@@ -780,6 +809,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       return await this.rates.getRate(currencyCode)
     } catch (error) {
       if (error instanceof PriceUnavailableError) {
+        this.logger_.error(`BSV could not start: ${error.message}`)
         throw new MedusaError(MedusaError.Types.UNEXPECTED_STATE, error.message)
       }
 
@@ -849,25 +879,27 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       confirmations: active.confirmations,
       required_confirmations: this.requiredConfirmations,
       paid_satoshis: active.paid_satoshis,
+      seen_satoshis: 0,
       txid: active.txid,
 
       underpaid: false,
       overpaid: settledRows.some((row) => isOver(row, this.settings_)),
-      invalid: rows.some((row) => Boolean(row.invalid_at)),
+      invalid: false,
       credits: this.credits_(rows),
 
       captured_at: active.captured_at,
       canceled_at: active.canceled_at,
     }
 
-    // A shortfall the customer has since topped up, or one too small to quote
-    // again, no longer counts.
+    // A shortfall the customer has since topped up no longer counts.
     data.underpaid =
       !this.isPaid_(data) && settledRows.some((row) => isShort(row, this.settings_))
 
     const counted = outputs
       .filter((output) => output.address === active.id && output.kind === "counted")
       .reduce((sum, output) => sum + output.satoshis, 0)
+
+    data.seen_satoshis = counted
 
     return { data, rows, outputs, counted }
   }
@@ -901,31 +933,30 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
   }
 
   /**
-   * The order is paid once the last address settled in full: each address is
-   * quoted for whatever the earlier ones left outstanding. A shortfall that
-   * rounds away in the order currency also counts as paid, because no
-   * remainder could be quoted for it.
+   * The order is paid once the last address settled with the satoshis it was
+   * quoted for, less `paymentTolerance`: each address is quoted for whatever
+   * the earlier ones left outstanding. Paid is judged in satoshis only, on
+   * the exact amount due.
    */
   protected isPaid_(data: BsvPaymentData): boolean {
     const active = data.payments[data.payments.length - 1]
 
     return (
       active.payment_status === BsvPaymentStatus.SETTLED &&
-      (active.paid_satoshis >=
-        minimumAcceptedSatoshis(active.expected_satoshis, this.underpaymentTolerance) ||
-        data.paid_fiat >= data.fiat_amount)
+      active.paid_satoshis >=
+        minimumAcceptedSatoshis(active.expected_satoshis, this.underpaymentTolerance)
     )
   }
 
   /**
-   * Maps the session onto a payment session status. A first address only
-   * asks Medusa to place the order once what was counted on it reaches the
-   * quote, so a stray few satoshis cannot reserve stock. Anything short of a
-   * settled payment after that stays in `pending_authorization`: the customer
+   * Maps the session onto a payment session status: only a first address
+   * with nothing seen stays pending. Any
+   * payment seen places the order with payment status Awaiting, and anything
+   * short of a settled payment stays in `pending_authorization`: the customer
    * may still send the remainder, and a settled shortfall gets a new address
    * for it.
    */
-  protected getStatusFor_(data: BsvPaymentData, counted: number): PaymentSessionStatus {
+  protected getStatusFor_(data: BsvPaymentData): PaymentSessionStatus {
     if (data.canceled_at) {
       return PaymentSessionStatus.CANCELED
     }
@@ -936,17 +967,8 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
 
     const active = data.payments[data.payments.length - 1]
 
-    if (data.payments.length === 1) {
-      if (active.payment_status === BsvPaymentStatus.NEW) {
-        return PaymentSessionStatus.PENDING
-      }
-
-      if (active.payment_status === BsvPaymentStatus.IN_PROGRESS) {
-        return counted >=
-          minimumAcceptedSatoshis(active.expected_satoshis, this.underpaymentTolerance)
-          ? PaymentSessionStatus.PENDING_AUTHORIZATION
-          : PaymentSessionStatus.PENDING
-      }
+    if (data.payments.length === 1 && active.payment_status === BsvPaymentStatus.NEW) {
+      return PaymentSessionStatus.PENDING
     }
 
     return PaymentSessionStatus.PENDING_AUTHORIZATION

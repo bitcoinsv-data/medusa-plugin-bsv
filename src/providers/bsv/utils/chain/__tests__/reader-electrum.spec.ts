@@ -61,7 +61,7 @@ describe("the capture check with ElectrumR", () => {
     await server.close()
   })
 
-  it("never reads ElectrumR for a capture: the services in chainProviders answer, in their order", async () => {
+  it("never reads ElectrumR for a capture: the first service in chainProviders answers", async () => {
     const { fetch, calls } = mockFetch({
       [`${WOC}/txs`]: () => ({ body: [restMined()] }),
       [`${BB}/bsv/main/txs`]: () => ({ body: [restMined()] }),
@@ -70,8 +70,8 @@ describe("the capture check with ElectrumR", () => {
 
     const result = await r.confirmTransactions([txid])
 
-    expect(result.get(txid)!.map((item) => item.operator)).toEqual(["whatsonchain", "bananablocks"])
-    expect(calls).toHaveLength(2)
+    expect(result.get(txid)!.map((item) => item.operator)).toEqual(["whatsonchain"])
+    expect(calls).toHaveLength(1)
     expect(server.connections).toBe(0)
     expect(server.requests.some((request) => request.method === "blockchain.transaction.get")).toBe(false)
   })

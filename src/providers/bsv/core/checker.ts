@@ -15,45 +15,54 @@ import {
   inProgressPatch,
   judgeRow,
   kindFor,
-  LATE_GRACE_MS,
   tipWindowId,
 } from "./ledger"
-import { AppContainer, placeFailure } from "./runtime"
+import { AppContainer } from "./runtime"
 import { Settings } from "./settings"
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const HOUR_MS = 60 * 60 * 1000
-/** Rows with nothing in progress are read this often. */
-export const IDLE_CHECK_MS = 10 * 60 * 1000
+/**
+ * An address is read less often as it ages: at every run until it is this
+ * old (3 days)...
+ */
+export const ORDER_AGE_THRESHOLD_MS = 3 * DAY_MS
+/** ... then once per this interval (1 hour). */
+export const LOW_FREQUENCY_INTERVAL_MS = HOUR_MS
 /** A row Medusa has not finished is announced again at every run for this long. */
 const EAGER_MS = 2 * HOUR_MS
-/** ... then hourly, until this age, when one line asks the merchant to look. */
+/** ... then hourly, until this age. */
 const GIVE_UP_MS = 3 * DAY_MS
 /** Rows read per run, oldest due first. */
 const MAX_DUE = 400
 const MAX_EMIT = 100
+
 /**
- * A captured payment is read by transaction id until it has this many
- * confirmations, every two minutes, at most this many rows per run, all in one batched read.
+ * When an address with nothing in progress is read next. An unpaid address
+ * is read at every run while it is younger than `ORDER_AGE_THRESHOLD_MS` or
+ * would stop being read within the next interval, otherwise once per
+ * interval. A settled or canceled address is read once per interval for the
+ * rest of its window.
  */
-export const WATCH_CONFIRMATIONS = 6
-export const WATCH_EVERY_MS = 2 * 60 * 1000
-const MAX_WATCH = 20
-/** Reads in a row, each at least two minutes after the last, that find the transaction nowhere. */
-const MISSING_READS = 3
-/** Data services that must answer "not found" before a read counts as missing. */
-const MISSING_SERVICES = 2
+export function idleCheckAt(
+  row: Pick<AddressRow, "issued_at" | "watch_until" | "status" | "canceled_at">,
+  now: number
+): number {
+  const unpaid = row.status === "new" && !row.canceled_at
+
+  if (!unpaid) {
+    return now + LOW_FREQUENCY_INTERVAL_MS
+  }
+
+  const young = now - row.issued_at <= ORDER_AGE_THRESHOLD_MS
+  const endsSoon = row.watch_until - now <= LOW_FREQUENCY_INTERVAL_MS
+
+  return young || endsSoon ? now : now + LOW_FREQUENCY_INTERVAL_MS
+}
 
 /** The payment session id of an address, for the lines the merchant reads. */
 function sessionOf(row: AddressRow): string {
   return row.session_id ?? row.idempotency_key ?? ""
-}
-
-/** Why Medusa would not place the order of an address, as the last attempt of this process reported it. */
-function reasonFor(address: string): string {
-  const reason = placeFailure(address)
-
-  return reason ? ` (${reason})` : ""
 }
 
 interface Logger {
@@ -66,6 +75,8 @@ export interface CheckerDeps {
   /** Name of the provider in Medusa, for example `bsv_bsv`. */
   provider: string
   xpubId: string
+  /** Earlier keys whose addresses this provider handed out and still reads. */
+  retiredXpubIds?: string[]
   store: BsvStore
   reader: ChainReader
   settings: Settings
@@ -100,14 +111,13 @@ export interface CheckSummary {
  * stops half way loses nothing and counts nothing twice.
  */
 export class PaymentChecker {
-  private static readonly gaveUp = new Set<string>()
-  /** Set once the watch has failed, so its failure is logged once. */
-  private static watchFailed = false
-
   private readonly now: () => number
+  /** The keys whose addresses this checker reads: the current one, then earlier ones. */
+  private readonly keys: string[]
 
   constructor(private readonly deps: CheckerDeps) {
     this.now = deps.now ?? Date.now
+    this.keys = [deps.xpubId, ...(deps.retiredXpubIds ?? [])]
   }
 
   async run(options: RunOptions = {}): Promise<CheckSummary> {
@@ -122,9 +132,11 @@ export class PaymentChecker {
       options.tip !== undefined && options.tip > 0 ? options.tip : await this.refreshTip_(now)
     const due = targeted
       ? (await store.addressesById(options.only!)).filter(
-          (row) => row.xpub_id === this.deps.xpubId && row.watch_until > now
+          (row) =>
+            this.keys.includes(row.xpub_id) &&
+            (row.watch_until > now || row.status === "in_progress")
         )
-      : await store.dueAddresses(now, MAX_DUE, this.deps.xpubId)
+      : await store.dueAddresses(now, MAX_DUE, this.keys)
 
     if (due.length) {
       const watched = due.map((row) => ({
@@ -151,22 +163,6 @@ export class PaymentChecker {
 
     // Rows that waited for a fresh rate are tried again even when unread.
     summary.emitted = await this.emitPending_(now)
-
-    // Captured payments are followed to 6 confirmations. A targeted run (the
-    // live line) leaves that to the job.
-    if (!targeted) {
-      try {
-        await this.watchCaptured_(now)
-      } catch (error) {
-        // Most likely the migration of 1.0.1 has not been run yet: say so once, and go on.
-        if (!PaymentChecker.watchFailed) {
-          PaymentChecker.watchFailed = true
-          this.deps.logger.warn(
-            `Watching BSV payments to 6 confirmations failed: ${(error as Error).message}. If the database was not migrated after the update, run npx medusa db:migrate.`
-          )
-        }
-      }
-    }
 
     return summary
   }
@@ -240,16 +236,7 @@ export class PaymentChecker {
 
       changed = true
 
-      if (kind === "late") {
-        await this.alert_({
-          kind: "late_payment",
-          address: row.id,
-          satoshis: output.satoshis,
-          txid: output.txid,
-          session_id: row.session_id,
-          message: `BSV payment session ${sessionOf(row)}: Paid late, ${satoshisToBsvString(output.satoshis)} BSV (txid ${output.txid}). Review any late or partial payment before deciding whether to fulfill or refund.`,
-        })
-      } else if (kind === "before_issue") {
+      if (kind === "before_issue") {
         logger.warn(
           `Output ${id} on ${row.id} is older than the address was. It was not counted.`
         )
@@ -257,6 +244,10 @@ export class PaymentChecker {
     }
 
     let outputs = await store.listOutputs([row.id])
+
+    if (row.status === "canceled" || row.canceled_at) {
+      await this.paidLate_(row, outputs)
+    }
 
     // A payment that first shows up after its quote ended is judged against
     // the quote stored on the address: what was sent is worth what it was
@@ -292,25 +283,47 @@ export class PaymentChecker {
     }
 
     const settled = (patch.status ?? row.status) === "settled"
-    // A new address stays on the fast pace until the grace after its quote has
-    // passed, so a payment the services list late is still read promptly.
-    const active =
-      (patch.status ?? row.status) === "in_progress" ||
-      ((patch.status ?? row.status) === "new" &&
-        row.price_locked_until + LATE_GRACE_MS > now)
     const next: AddressPatch = {
       ...patch,
       last_checked_at: now,
-      next_check_at: active ? now : now + IDLE_CHECK_MS,
     }
 
     if (settled && !row.settled_at) {
       next.watch_until = Math.max(row.watch_until, now + settings.watchDays * DAY_MS)
     }
 
+    // A payment being confirmed, and a new address while its quote runs, are
+    // read at every run; other addresses at the pace of idleCheckAt.
+    const active =
+      (patch.status ?? row.status) === "in_progress" ||
+      ((patch.status ?? row.status) === "new" && row.price_locked_until > now)
+
+    next.next_check_at = active
+      ? now
+      : idleCheckAt(
+          {
+            issued_at: row.issued_at,
+            watch_until: next.watch_until ?? row.watch_until,
+            status: patch.status ?? row.status,
+            canceled_at: row.canceled_at,
+          },
+          now
+        )
+
     if (changed) {
       next.observed_seq = row.observed_seq + 1
       next.observed_at = now
+    }
+
+    if (row.settled_at !== null) {
+      // A row settled before this read keeps what it settled with: only the
+      // time of this read and of the next one are written.
+      await store.updateAddress(row.id, {
+        last_checked_at: now,
+        next_check_at: next.next_check_at,
+      })
+
+      return changed
     }
 
     // A run that started long ago must not undo what a newer run settled.
@@ -320,7 +333,26 @@ export class PaymentChecker {
       patch.status === "settled" ? {} : { notSettled: true }
     )
 
+    if (written && row.status === "new" && patch.status === "in_progress") {
+      const seen = outputs
+        .filter((output) => output.kind === "counted")
+        .reduce((sum, output) => sum + output.satoshis, 0)
+
+      logger.info(
+        `BSV payment session ${sessionOf(row)}: ${satoshisToBsvString(seen)} BSV payment detected, awaiting confirmations.`
+      )
+    }
+
+    if (written && (patch.status ?? row.status) === "in_progress") {
+      await this.failedToConfirm_(row, outputs, now)
+    }
+
     if (written && patch.status === "settled" && row.status !== "settled") {
+      // A payment that confirms after its deadline is captured as usual, and the flag goes.
+      for (const txid of new Set(outputs.map((output) => output.txid))) {
+        await store.clearAlert(alertKey({ kind: "failed_to_confirm", address: row.id, txid }))
+      }
+
       await this.setAsideUnconfirmed_(outputs, tip)
 
       if (
@@ -336,11 +368,111 @@ export class PaymentChecker {
   }
 
   /**
-   * The capture gate for a row about to settle. Two different data services,
-   * each read fresh, must agree on every output being counted. Heights they
-   * agree on replace the stored ones, so a reorg before capture is followed
-   * and the row is judged again on the new block. Returns the outputs as they
-   * stand after that, whether the gate passed, and whether a height moved.
+   * Paid late on a canceled address: everything the address
+   * received, counted before the cancel and late after it, is judged against
+   * its quote. When a late output brings that to the amount, the alert goes
+   * out once, keyed on that output. Late money that stays short, and late
+   * money on top of counted money that had reached the amount already,
+   * raise nothing.
+   */
+  private async paidLate_(row: AddressRow, outputs: OutputRow[]): Promise<void> {
+    const received = outputs
+      .filter((output) => output.kind === "counted" || output.kind === "late")
+      .sort(
+        (a, b) =>
+          a.first_seen_at - b.first_seen_at ||
+          (a.txid < b.txid ? -1 : a.txid > b.txid ? 1 : 0) ||
+          a.vout - b.vout
+      )
+
+    if (!received.some((output) => output.kind === "late")) {
+      return
+    }
+
+    const minimum = minimumAcceptedSatoshis(row.expected_satoshis, this.deps.settings.underpaymentTolerance)
+    const total = received.reduce((sum, output) => sum + output.satoshis, 0)
+    let running = 0
+    let reached = -1
+
+    for (const [index, output] of received.entries()) {
+      running += output.satoshis
+
+      if (running >= minimum) {
+        reached = index
+        break
+      }
+    }
+
+    // Money counted before the cancel that already reached the amount is not
+    // Paid late: only an address that late money completes is Paid late.
+    if (reached < 0 || received[reached].kind !== "late") {
+      return
+    }
+
+    const completing = received[reached]
+
+    await this.alert_({
+      kind: "late_payment",
+      address: row.id,
+      satoshis: total,
+      txid: completing.txid,
+      session_id: row.session_id ?? row.idempotency_key,
+      message: `BSV payment session ${sessionOf(row)}: Paid late, ${satoshisToBsvString(total)} BSV (txid ${completing.txid}). Review any late or partial payment before deciding whether to fulfill or refund.`,
+    })
+  }
+
+  /**
+   * Failed to confirm: a payment whose full amount was reached before its
+   * quote ran out and that is still not settled `monitoringExpiration`
+   * minutes after that is flagged,
+   * once. The counted outputs are summed in order of first sight; the one at
+   * which the sum first reaches the amount must have been seen by the end of
+   * the quote. A payment completed after the quote ran out, or a short one,
+   * has no deadline.
+   */
+  private async failedToConfirm_(row: AddressRow, outputs: OutputRow[], now: number): Promise<void> {
+    const { settings } = this.deps
+    const counted = outputs
+      .filter((output) => output.kind === "counted")
+      .sort(
+        (a, b) =>
+          a.first_seen_at - b.first_seen_at ||
+          (a.txid < b.txid ? -1 : a.txid > b.txid ? 1 : 0) ||
+          a.vout - b.vout
+      )
+    const minimum = minimumAcceptedSatoshis(row.expected_satoshis, settings.underpaymentTolerance)
+    let running = 0
+    const completing = counted.find((output) => (running += output.satoshis) >= minimum)
+
+    if (
+      !completing ||
+      completing.first_seen_at > row.price_locked_until ||
+      now <= row.price_locked_until + settings.monitoringMinutes * 60_000
+    ) {
+      return
+    }
+
+    const earliest = counted[0]
+    const seen = counted.reduce((sum, output) => sum + output.satoshis, 0)
+
+    await this.alert_({
+      kind: "failed_to_confirm",
+      address: row.id,
+      satoshis: seen,
+      txid: earliest.txid,
+      session_id: row.session_id ?? row.idempotency_key,
+      message: `BSV payment session ${sessionOf(row)} has payments that failed to confirm on time. Verify the payment independently before changing the status or refunding it.`,
+      level: "warn",
+    })
+  }
+
+  /**
+   * The capture gate for a row about to settle. Each transaction is judged
+   * on the answer of the first data service that answers for it, read fresh.
+   * The heights of those answers replace the stored ones, so a reorg before
+   * capture is followed and the row is judged again on the new block.
+   * Returns the outputs as they stand after that, whether the gate passed,
+   * and whether a height moved.
    */
   private async gate_(
     row: AddressRow,
@@ -398,7 +530,7 @@ export class PaymentChecker {
           output.block_height !== null &&
           verdict.unconfirmed.has(output.id)
         ) {
-          // Back in the mempool after a reorg, and two services agree.
+          // Back in the mempool after a reorg.
           await store.setOutputHeight(output.id, null, { overwrite: true })
           changedHeight = true
         }
@@ -415,11 +547,11 @@ export class PaymentChecker {
         return { ok: true, outputs, moved }
       }
 
-      // The outputs two services confirm may cover the amount due on their
-      // own. An output fewer than two services still list, and that none
-      // lists differently, must not hold them back: it loses its stored
-      // height and is set aside as late when the row settles. Any
-      // disagreement still blocks the capture.
+      // The outputs that passed may cover the amount due on their own. An
+      // output of a transaction no service answered for must not hold them
+      // back: it loses its stored height and is set aside as late when the
+      // row settles. An answer that lists an output differently still blocks
+      // the capture.
       const confirmed = counting.filter((output) => verdict.passed.has(output.id))
       const rest = counting.filter((output) => !verdict.passed.has(output.id))
 
@@ -431,12 +563,7 @@ export class PaymentChecker {
           minimumAcceptedSatoshis(row.expected_satoshis, settings.underpaymentTolerance)
       ) {
         for (const output of rest) {
-          if (settings.confirmations === 0) {
-            // Without a confirmation to wait for, the height does not take it out of counting.
-            await store.setOutputKind(output.id, "late")
-          } else {
-            await store.setOutputHeight(output.id, null, { overwrite: true })
-          }
+          await store.setOutputHeight(output.id, null, { overwrite: true })
         }
 
         moved = true
@@ -473,134 +600,20 @@ export class PaymentChecker {
   private alert_(alert: Parameters<typeof raiseAlert>[1]): Promise<boolean> {
     const { provider, store, logger, app } = this.deps
 
-    return raiseAlert({ provider, store, logger, app }, alert)
-  }
-
-  /**
-   * Reads each settled payment's transactions by txid, every two minutes,
-   * until every one has 6 confirmations. All the due rows are read in one
-   * batched call. A transaction no data service has (at least two different
-   * services said in so many words that they do not know it) on three reads in
-   * a row marks the row
-   * invalid and tells the merchant; if it is found again the mark is cleared.
-   * Medusa's payment and order status are never touched: the merchant decides.
-   */
-  private async watchCaptured_(now: number): Promise<void> {
-    const { store, reader, logger } = this.deps
-    const rows = await store.watchedPayments(
-      now,
-      now - WATCH_EVERY_MS,
-      MAX_WATCH,
-      this.deps.xpubId
-    )
-
-    if (!rows.length) {
-      return
-    }
-
-    const all = (await store.listOutputs(rows.map((row) => row.id))).filter(
-      (output) => output.kind === "counted"
-    )
-    const read = await reader.confirmTransactions(
-      [...new Set(all.map((output) => output.txid))],
-    )
-
-    for (const row of rows) {
-      const outputs = all.filter((output) => output.address === row.id)
-      const txids = [...new Set(outputs.map((output) => output.txid))]
-
-      if (!txids.length) {
-        await store.updateAddress(row.id, { watch_done_at: now, last_watch_at: now })
-
-        continue
-      }
-
-      const answers = (txid: string) => read.get(txid) ?? []
-      const missing = txids.filter(
-        (txid) => !answers(txid).length && (read.notFound?.get(txid) ?? 0) >= MISSING_SERVICES
-      )
-      const patch: AddressPatch = { last_watch_at: now }
-      // The flag is announced so the session data (and the order widget) show it.
-      // observed_seq and observed_at stay as they are: they time Medusa's own work on the row.
-      let announce = false
-
-      if (missing.length) {
-        patch.missing_reads = row.missing_reads + 1
-
-        if (patch.missing_reads >= MISSING_READS && !row.invalid_at) {
-          patch.invalid_at = now
-          announce = true
-        }
-      } else if (txids.every((txid) => answers(txid).length)) {
-        patch.missing_reads = 0
-
-        if (row.invalid_at) {
-          patch.invalid_at = null
-          announce = true
-        }
-
-        const depth = Math.min(
-          ...txids.flatMap((txid) =>
-            answers(txid).map((answer) => answer.fact.confirmations ?? 0)
-          )
-        )
-
-        if (depth >= WATCH_CONFIRMATIONS) {
-          patch.watch_done_at = now
-        }
-      }
-
-      await store.updateAddress(row.id, patch)
-
-      if (announce) {
-        await this.deps.emit(this.deps.provider, row.id)
-      }
-
-      if (patch.invalid_at) {
-        const txid = missing[0]
-        const lost = outputs.filter((output) => output.txid === txid)
-
-        await this.alert_({
-          kind: "invalid",
-          address: row.id,
-          satoshis: lost.reduce((sum, output) => sum + output.satoshis, 0),
-          txid,
-          session_id: row.session_id,
-          message: `Money that paid this order left the chain (BSV payment session ${sessionOf(row)}): do not ship it until the order page shows it paid again.`,
-          level: "warn",
-        })
-      } else if (patch.invalid_at === null) {
-        for (const txid of txids) {
-          await store.clearAlert(alertKey({ kind: "invalid", address: row.id, txid }))
-        }
-
-        logger.info(`BSV payment session ${sessionOf(row)} is paid in full again.`)
-      }
-    }
+    return raiseAlert({ provider, store, logger, app, now: this.now }, alert)
   }
 
   private async emitPending_(now: number): Promise<number> {
     const { store, deps } = { store: this.deps.store, deps: this.deps }
-    const pending = await store.unappliedAddresses(MAX_EMIT, deps.xpubId)
+    const pending = await store.unappliedAddresses(MAX_EMIT, this.keys)
     let emitted = 0
 
     for (const row of pending) {
       const age = now - (row.observed_at ?? now)
       const since = row.last_emitted_at === null ? Infinity : now - row.last_emitted_at
 
+      // The order_not_placed alert went out at the first failure.
       if (age > GIVE_UP_MS) {
-        if (!PaymentChecker.gaveUp.has(row.id)) {
-          PaymentChecker.gaveUp.add(row.id)
-          await this.alert_({
-            kind: "order_not_placed",
-            address: row.id,
-            satoshis: row.paid_satoshis || null,
-            txid: row.txid,
-            session_id: row.session_id,
-            message: `BSV: payment session ${sessionOf(row)} is paid in the wallet, but Medusa would not complete its cart${reasonFor(row.id)}. It needs attention: the buyer paid.`,
-          })
-        }
-
         continue
       }
 

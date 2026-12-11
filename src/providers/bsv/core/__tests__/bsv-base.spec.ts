@@ -2,7 +2,14 @@ import { Utils } from "@bsv/sdk"
 import { PaymentActions, PaymentSessionStatus } from "@medusajs/framework/utils"
 
 import { MemoryStore } from "../../../../modules/bsv-payment/__tests__/memory-store"
-import { deprecationWarning, electrumFor, networkFor } from "../settings"
+import {
+  bsvProviders,
+  deprecationWarning,
+  electrumFor,
+  networkFor,
+  priceLimits,
+  settingsFor,
+} from "../settings"
 import { PriceUnavailableError } from "../../utils/rates"
 import BsvProviderService from "../../services/bsv-provider"
 import { BsvOptions, BsvPaymentData, BsvPaymentStatus } from "../../types"
@@ -31,7 +38,7 @@ describe("BsvProviderService", () => {
     it("requires an xpub", () => {
       expect(() =>
         BsvProviderService.validateOptions({} as BsvOptions)
-      ).toThrow(/xpub is required/)
+      ).toThrow(/^An xpub is required in the BSV provider's options$/)
     })
 
     it("accepts a test network key (tpub) and runs the provider on the test network", () => {
@@ -43,6 +50,8 @@ describe("BsvProviderService", () => {
       expect(() => BsvProviderService.validateOptions({ xpub: tpub })).not.toThrow()
       expect(networkFor({ xpub: tpub })).toBe("test")
       expect(networkFor({ xpub: XPUB })).toBe("main")
+      // A key that cannot be read is not given a network.
+      expect(() => networkFor({ xpub: "xpub123" })).toThrow(/^Invalid wallet format: /)
       expect(electrumFor({ xpub: tpub, electrum: {} })).toBe(false)
       expect(electrumFor({ xpub: tpub, electrum: { servers: ["wss://test.example:1"] } })).toEqual({
         servers: ["wss://test.example:1"],
@@ -67,6 +76,22 @@ describe("BsvProviderService", () => {
       expect(() =>
         BsvProviderService.validateOptions({ xpub: "xpub123" })
       ).toThrow(/^Invalid wallet format: /)
+    })
+
+    it("words any other error while reading the key as Invalid wallet format", () => {
+      jest.isolateModules(() => {
+        jest.doMock("../../utils/xpub", () => ({
+          ...jest.requireActual("../../utils/xpub"),
+          parseXpub: () => {
+            throw new Error("Point is not on the curve")
+          },
+        }))
+
+        const { validateOptions } = require("../settings")
+
+        expect(() => validateOptions(baseOptions)).toThrow(/^Invalid wallet format: Point is not on the curve$/)
+      })
+      jest.dontMock("../../utils/xpub")
     })
 
     it("accepts a key at any depth", () => {
@@ -135,23 +160,109 @@ describe("BsvProviderService", () => {
       ).toThrow(/fraction between 0 and 1/)
     })
 
-    it("refuses a chainProviders list with fewer than two different services", () => {
-      for (const list of [
-        ["whatsonchain"],
-        ["bitails", "bitails"],
-        [{ name: "whatsonchain", apiKey: "k" }],
-      ]) {
+    it("accepts a chainProviders list of one service", () => {
+      for (const list of [["bitails"], ["bitails", "bitails"], [{ name: "whatsonchain", apiKey: "k" }]]) {
         expect(() =>
           BsvProviderService.validateOptions({ ...baseOptions, chainProviders: list as never })
-        ).toThrow("The BSV provider's chainProviders option needs at least two different services")
+        ).not.toThrow()
+      }
+    })
+
+    it("accepts 0 confirmations and works with 1", () => {
+      expect(() => BsvProviderService.validateOptions({ ...baseOptions, confirmations: 0 })).not.toThrow()
+      expect(settingsFor({ ...baseOptions, confirmations: 0 }).confirmations).toBe(1)
+      expect(settingsFor(baseOptions).confirmations).toBe(2)
+    })
+
+    it("keeps watchDays between one minute and 14 days", () => {
+      expect(settingsFor({ ...baseOptions, watchDays: 0.0001 }).watchDays).toBe(1 / 1440)
+      expect(settingsFor({ ...baseOptions, watchDays: 7.5 }).watchDays).toBe(7.5)
+      expect(settingsFor({ ...baseOptions, watchDays: 30 }).watchDays).toBe(14)
+      expect(() => BsvProviderService.validateOptions({ ...baseOptions, watchDays: -1 })).toThrow(/watchDays/)
+    })
+
+    it("keeps monitoringExpiration between 10 minutes and 24 days, 1440 by default", () => {
+      expect(settingsFor(baseOptions).monitoringMinutes).toBe(1440)
+      expect(settingsFor({ ...baseOptions, monitoringExpiration: 5 }).monitoringMinutes).toBe(10)
+      expect(settingsFor({ ...baseOptions, monitoringExpiration: 40000 }).monitoringMinutes).toBe(34560)
+      expect(() => BsvProviderService.validateOptions({ ...baseOptions, monitoringExpiration: 0 })).toThrow(
+        "The BSV provider's monitoringExpiration option must be a positive number"
+      )
+    })
+
+    it("warns once about limits on a price source, and takes them from the chainProviders entry", () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined)
+      const withPriceLimits = {
+        ...baseOptions,
+        priceProviders: [{ name: "coingecko", limits: { perMinute: 500 } } as never],
       }
 
+      try {
+        expect(() => BsvProviderService.validateOptions(withPriceLimits)).not.toThrow()
+        expect(() => BsvProviderService.validateOptions(withPriceLimits)).not.toThrow()
+        expect(warn).toHaveBeenCalledTimes(1)
+        expect(warn).toHaveBeenCalledWith(
+          "Option `limits` has no effect in priceProviders in BSV plugin. Set `limits` on the service's chainProviders entry."
+        )
+      } finally {
+        warn.mockRestore()
+      }
+
+      // The key has no effect: price reads keep the chainProviders limits.
+      expect(priceLimits(withPriceLimits)).toEqual({})
       expect(() =>
         BsvProviderService.validateOptions({
           ...baseOptions,
-          chainProviders: [{ name: "whatsonchain", apiKey: "k" }, "bananablocks"],
+          chainProviders: [{ name: "bananablocks", limits: { perMinute: 200 } }],
         })
       ).not.toThrow()
+      expect(
+        priceLimits({
+          ...baseOptions,
+          chainProviders: [{ name: "whatsonchain", limits: { perSecond: 10 } }, "bitails"],
+        })
+      ).toEqual({ whatsonchain: { perSecond: 10 } })
+    })
+
+    it("finds a provider registered from a local path or as a module object", () => {
+      const fs = require("fs")
+      const os = require("os")
+      const path = require("path")
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "bsv-project-"))
+
+      fs.writeFileSync(path.join(root, "package.json"), "{}")
+      fs.mkdirSync(path.join(root, "src", "providers", "bsv"), { recursive: true })
+      fs.writeFileSync(
+        path.join(root, "src", "providers", "bsv", "index.js"),
+        'module.exports = { services: [{ identifier: "bsv" }] }'
+      )
+      jest.spyOn(process, "cwd").mockReturnValue(root)
+
+      try {
+        const config = {
+          modules: [
+            {
+              resolve: "@medusajs/medusa/payment",
+              options: {
+                providers: [
+                  { resolve: "./src/providers/bsv", id: "local", options: baseOptions },
+                  { resolve: { services: [BsvProviderService] }, id: "object", options: baseOptions },
+                  { resolve: "./src/providers/other", id: "other", options: baseOptions },
+                ],
+              },
+            },
+          ],
+        }
+        const container = { resolve: () => config } as never
+
+        expect(bsvProviders(container).map((provider) => provider.hookName)).toEqual([
+          "bsv_local",
+          "bsv_object",
+        ])
+      } finally {
+        jest.restoreAllMocks()
+        fs.rmSync(root, { recursive: true, force: true })
+      }
     })
 
     it("rejects unknown and empty service lists and bad limits", () => {
@@ -216,8 +327,12 @@ describe("BsvProviderService", () => {
       expect(() => check("wss://sv2.satoshi.io:50004")).toThrow(/must be false, or an object/)
       expect(() => check({ servers: [] })).toThrow(/at least one address/)
       expect(() => check({ servers: "wss://a.test" })).toThrow(/at least one address/)
-      expect(() => check({ servers: [42] })).toThrow(/must be a text/)
-      expect(() => check({ maxSubscriptions: 0 })).toThrow(/maxSubscriptions/)
+      expect(() => check({ servers: [42] })).toThrow(
+        "A server address in the BSV provider's electrum option must be a string"
+      )
+      expect(() => check({ maxSubscriptions: 0 })).toThrow(
+        "The maxSubscriptions of the BSV provider's electrum option must be a positive integer"
+      )
       expect(() => check({ maxSubscriptions: 1.5 })).toThrow(/maxSubscriptions/)
     })
 
@@ -479,7 +594,7 @@ describe("BsvProviderService", () => {
           data: { session_id: "payses_1" },
           context: { idempotency_key: "payses_1" },
         })
-      ).rejects.toThrow(/cannot be priced in KES/)
+      ).rejects.toThrow(/^The price feeds do not quote KES, so BSV cannot price an amount in it\. Supported currencies: /)
       expect(await store.peekNextIndex(account.id)).toBe(0)
     })
 
@@ -492,10 +607,10 @@ describe("BsvProviderService", () => {
           currency_code: "usd",
           data: { session_id: "payses_1" },
         })
-      ).rejects.toThrow(/above zero/)
+      ).rejects.toThrow("Payment amount must be greater than 0, got 0 USD")
       await expect(
         provider.initiatePayment({ amount: 100, currency_code: "usd", data: {} })
-      ).rejects.toThrow(/payment session id/)
+      ).rejects.toThrow(/^BSV requires a Medusa payment session ID\.$/)
       expect(await store.peekNextIndex(account.id)).toBe(0)
     })
 
@@ -506,7 +621,7 @@ describe("BsvProviderService", () => {
         new PriceUnavailableError("BSV prices are not available right now. Please try again shortly.")
       )
 
-      const { provider, store } = buildProvider({}, { rates })
+      const { provider, store, container } = buildProvider({}, { rates })
 
       await expect(
         provider.initiatePayment({
@@ -517,6 +632,9 @@ describe("BsvProviderService", () => {
         })
       ).rejects.toThrow(/prices are not available/)
       expect(await store.peekNextIndex(account.id)).toBe(0)
+      expect(container.logger.error).toHaveBeenCalledWith(
+        "BSV could not start: BSV prices are not available right now. Please try again shortly."
+      )
     })
 
     it("never puts the xpub or the derivation index in the session data", async () => {
@@ -557,15 +675,41 @@ describe("BsvProviderService", () => {
       expect(result.status).toEqual(PaymentSessionStatus.PENDING_AUTHORIZATION)
     })
 
-    it("does not ask for the order while what was counted is far below the quote", async () => {
+    it("places the order once any payment is seen on the first address, however short", async () => {
       const { provider, store } = buildProvider()
 
-      await seed(store, row({ status: "in_progress", confirmations: 0, txid: "tx" }))
-      await countOutput(store, addressAt(0), 1)
+      await seed(
+        store,
+        row({ status: "in_progress", confirmations: 0, txid: "tx", expected_satoshis: 1_000_000 })
+      )
+      await countOutput(store, addressAt(0), 1_000)
 
       const result = await provider.getPaymentStatus(sessionInput())
 
-      expect(result.status).toEqual(PaymentSessionStatus.PENDING)
+      expect(result.status).toEqual(PaymentSessionStatus.PENDING_AUTHORIZATION)
+    })
+
+    it("gives the satoshis counted on the active address, confirmed or not", async () => {
+      const { provider, store } = buildProvider()
+
+      await seed(store, row({ status: "in_progress", confirmations: 0, txid: "tx", expected_satoshis: 1_000_000 }))
+      await countOutput(store, addressAt(0), 400_000)
+
+      const data = (await provider.getPaymentStatus(sessionInput())).data as BsvPaymentData
+
+      expect(data.seen_satoshis).toBe(400_000)
+    })
+
+    it("works with 1 confirmation when 0 is set: a full unconfirmed payment waits for its block", async () => {
+      const { provider, store } = buildProvider({ confirmations: 0 })
+
+      await seed(store, row({ status: "in_progress", confirmations: 0, txid: "tx" }))
+      await countOutput(store, addressAt(0), 100_000)
+
+      const result = await provider.getPaymentStatus(sessionInput())
+
+      expect(result.status).toEqual(PaymentSessionStatus.PENDING_AUTHORIZATION)
+      expect((result.data as BsvPaymentData).required_confirmations).toBe(1)
     })
 
     it("is captured once the active address settled in full", async () => {
@@ -742,8 +886,8 @@ describe("BsvProviderService", () => {
           "address", "amount_bsv", "bsv_price", "canceled_at", "captured_at", "confirmations",
           "credits", "currency_code", "expected_fiat", "expected_satoshis", "fiat_amount",
           "invalid", "overpaid", "paid_fiat", "paid_satoshis", "payment_status", "payment_uri",
-          "payments", "price_locked_until", "required_confirmations", "session_id", "txid",
-          "underpaid",
+          "payments", "price_locked_until", "required_confirmations", "seen_satoshis", "session_id",
+          "txid", "underpaid",
         ].sort()
       )
       expect(Object.keys(data.payments[0]).sort()).toEqual(
@@ -982,17 +1126,37 @@ describe("BsvProviderService", () => {
 
       await seed(store, row())
 
+      const before = Date.now()
       const result = await provider.cancelPayment(sessionInput())
       const [canceled] = await store.listByKey("payses_1")
 
       expect((result.data as BsvPaymentData).canceled_at).toEqual(expect.any(Number))
       expect(canceled.status).toBe("canceled")
-      expect(canceled.next_check_at).toBeGreaterThan(Date.now())
+      // Young addresses are read at every run only while unpaid: a canceled
+      // row is read once an hour, also under 3 days old.
+      expect(canceled.next_check_at).toBeGreaterThanOrEqual(before + 60 * 60 * 1000)
+      expect(canceled.next_check_at).toBeLessThanOrEqual(Date.now() + 60 * 60 * 1000)
       expect(canceled.watch_until).toBeGreaterThan(Date.now())
 
       const status = await provider.getPaymentStatus(sessionInput())
 
       expect(status.status).toEqual(PaymentSessionStatus.CANCELED)
+    })
+
+    it("reads a canceled row older than 3 days once an hour", async () => {
+      const { provider, store } = buildProvider()
+      const issued = Date.now() - 4 * 86_400_000
+
+      await seed(store, row({ issued_at: issued, price_locked_until: issued + 600_000 }))
+
+      const before = Date.now()
+
+      await provider.cancelPayment(sessionInput())
+
+      const [canceled] = await store.listByKey("payses_1")
+
+      expect(canceled.next_check_at).toBeGreaterThanOrEqual(before + 60 * 60 * 1000)
+      expect(canceled.next_check_at).toBeLessThanOrEqual(Date.now() + 60 * 60 * 1000)
     })
 
     it("does nothing for a session without addresses", async () => {
@@ -1159,24 +1323,25 @@ describe("BsvProviderService", () => {
       )
     })
 
-    it("refuses an address claimed by two open sessions", async () => {
+    it("credits the session the address was handed out for when two open sessions carry it", async () => {
       const { provider, store, container } = buildProvider()
 
       await seed(store, row({ observed_seq: 1, status: "in_progress" }))
+      await countOutput(store, addressAt(0), 1_000)
       container.paymentSessionService.list.mockResolvedValue([
-        { id: "payses_1", data: { address: addressAt(0) } },
         { id: "payses_2", data: { address: addressAt(0) } },
+        { id: "payses_1", data: { address: addressAt(0) } },
       ])
 
       const result = await provider.getWebhookActionAndData(event())
 
-      expect(result.action).toEqual(PaymentActions.NOT_SUPPORTED)
-      expect(container.logger.error).toHaveBeenCalledWith(expect.stringContaining("2 open"))
-      expect(container.paymentSessionService.update).not.toHaveBeenCalled()
-      expect((await store.getAddress(addressAt(0)))!.session_id).toBeNull()
+      expect(result.action).toEqual(PaymentActions.PENDING_AUTHORIZATION)
+      expect(result.data).toEqual(expect.objectContaining({ session_id: "payses_1" }))
+      expect(container.logger.error).not.toHaveBeenCalled()
+      expect((await store.getAddress(addressAt(0)))!.session_id).toBe("payses_1")
     })
 
-    it("refuses a session that is not the one the address was handed out for", async () => {
+    it("links nothing, with no line, when only another session carries the address", async () => {
       const { provider, store, container } = buildProvider()
 
       await seed(store, row({ observed_seq: 1, status: "in_progress" }))
@@ -1188,6 +1353,33 @@ describe("BsvProviderService", () => {
 
       expect(result.action).toEqual(PaymentActions.NOT_SUPPORTED)
       expect(container.paymentSessionService.update).not.toHaveBeenCalled()
+      expect(container.logger.error).not.toHaveBeenCalled()
+      expect((await store.getAddress(addressAt(0)))!.session_id).toBeNull()
+    })
+
+    it("refuses a row with no payment session id", async () => {
+      const { provider, store, container } = buildProvider()
+
+      await seed(store, row({ observed_seq: 1, status: "in_progress", idempotency_key: null }))
+      openSession(container, store)
+
+      expect((await provider.getWebhookActionAndData(event())).action).toEqual(PaymentActions.NOT_SUPPORTED)
+    })
+
+    it("answers for an address of an earlier key this provider handed out", async () => {
+      const { provider, store, container } = buildProvider()
+
+      await seed(store, row({ observed_seq: 1, status: "in_progress", xpub_id: "earlier-key" }))
+      await countOutput(store, addressAt(0), 1_000)
+      openSession(container, store)
+
+      expect((await provider.getWebhookActionAndData(event())).action).toEqual(PaymentActions.NOT_SUPPORTED)
+
+      await store.setWindow("issuer:earlier-key", { value: "bsv_bsv" })
+
+      expect((await provider.getWebhookActionAndData(event())).action).toEqual(
+        PaymentActions.PENDING_AUTHORIZATION
+      )
     })
 
     it("refuses an address that no open session carries", async () => {

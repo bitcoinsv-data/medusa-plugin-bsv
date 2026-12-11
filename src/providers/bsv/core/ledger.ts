@@ -1,3 +1,5 @@
+import { MathBN } from "@medusajs/framework/utils"
+
 import { isOverpaid, isUnderpaid, minimumAcceptedSatoshis } from "../utils/amounts"
 import {
   AddressPatch,
@@ -8,8 +10,8 @@ import {
 import { Settings } from "./settings"
 
 /**
- * Currencies that have no minor unit or three decimals, as listed in Medusa's
- * own Stripe provider (get-smallest-unit.ts). Every other currency has two.
+ * Currencies that have no minor unit, and currencies with three decimals.
+ * Every other currency has two.
  */
 const ZERO_DECIMAL_CURRENCIES = new Set([
   "BIF", "CLP", "DJF", "GNF", "JPY", "KMF", "KRW", "MGA", "PYG", "RWF",
@@ -28,11 +30,22 @@ export function fiatDecimals(currencyCode: string): number {
   return THREE_DECIMAL_CURRENCIES.has(code) ? 3 : 2
 }
 
-/** A new address is read at the fast pace until this long after its quote ended, so a payment the services list late is still read promptly. */
-export const LATE_GRACE_MS = 60_000
-
 export function roundFiat(amount: number, currencyCode = "usd"): number {
   return Number(amount.toFixed(fiatDecimals(currencyCode)))
+}
+
+/**
+ * What is still due on an order total: the total less what the addresses
+ * received, each valued at the rate it was quoted at. It is worked out in
+ * decimals and not rounded to the currency, so a shortfall smaller than the currency's
+ * smallest unit is still due, and is kept as a plain decimal such as 0.004.
+ */
+export function dueFiat(total: number, rows: AddressRow[]): number {
+  const paid = rows
+    .filter((row) => row.expected_satoshis > 0)
+    .map((row) => MathBN.div(MathBN.mult(row.fiat_amount, row.paid_satoshis), row.expected_satoshis))
+
+  return MathBN.sub(total, ...paid).toNumber()
 }
 
 /**

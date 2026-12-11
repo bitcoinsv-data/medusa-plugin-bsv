@@ -1,5 +1,42 @@
 # Changelog
 
+## 2.1.0
+
+No database migration is needed.
+
+- `confirmations: 0` now works as `1`. Existing configs keep working; a payment waiting when you update is captured after 1 confirmation. This reverses the 2.0.0 rule that a payment was captured as soon as it was seen.
+- A payment is captured on the answer of one chain service. The next service in `chainProviders` is asked only when one fails; a service that lists the payment with another amount holds the capture. `chainProviders` can have a single entry. The rule that two services must agree is gone.
+- `watchDays` runs from 1 minute to 14 days (default 7). A stored value outside that range works as the nearest one. An address with a payment being confirmed is read until it settles, whatever `watchDays` says. An unpaid address is read at every run until it is 3 days old, then once an hour, and at every run again in the last hour of its window. A settled or canceled address is read once an hour. This replaces the 10-minute pace and the 60-second grace after the quote.
+- New option `monitoringExpiration` (minutes, default 1440, from 10 to 34560). A full payment made before the quote ran out and not confirmed this long after the quote ran out is flagged Invalid on the order page in place of Confirming and raises the alert `failed_to_confirm`. If it confirms later, it is captured. The order page shows the Monitoring Date of each address; it follows the current option, so a change applies to open addresses too. A value outside the range works as the nearest one.
+- A captured payment is no longer read by transaction id: reading stops at settlement. The 6-confirmation watch, the rule that marked a payment invalid when no service found its transaction on 3 reads, the alert `invalid` and the Review required badge are gone. The `invalid` field of the session data is no longer set: it stays, always `false`, and will be removed in a later major version. The database columns of the watch stay, unused, so no migration is needed.
+- A payment is paid only when the satoshis of its last address reach the quote less `paymentTolerance`. A shortfall worth less than the currency's smallest unit no longer counts as paid: it gets a remainder address. The remainder is worked out exactly and rounded up in satoshis, at least 1 satoshi. Its fiat amount is kept as a plain decimal, not rounded to the currency, and the order page and the example page show it with the decimals it needs: a remainder of 0.004 USD shows as $0.004 on the order page and 0.004 USD on the example page, never 0.00.
+- Any payment seen on the first address places the order with payment status Awaiting.
+- A payment is credited to the payment session its address was handed out for, also when other sessions carry the address.
+- After an `xpub` change, addresses handed out under the earlier key are still read by the provider that handed them out, and their payments placed as orders. They are read only on their own network: after you switch from a `tpub` to a live `xpub`, test checkouts still open are no longer read.
+- BSV providers are also found when `resolve` is a local path or a module. The log says when an enabled pp_bsv provider has no options or the plugin is not configured. A provider you took out of `medusa-config.ts`, which Medusa keeps as disabled, is not reported.
+- Late money on a canceled address shows Paid late, and raises the alert, only when everything the address received reaches the amount, otherwise Paid partial. Extra money on a settled address, or on a canceled address that was already paid in full, shows under Multiple payments and raises no alert. This replaces the 2.0.0 Paid late row for every late payment.
+- Alerts also appear in the notifications of Medusa Admin; this brings back the admin feed notification removed in 2.0.0. `order_not_placed` is raised at the first failure, not after 3 days.
+- An alert that could not be sent is sent again (10 s, 1 min, then every 10 min, up to 8 times). The event can fire more than once for one payment.
+- New Admin page BSV payments with search, a status filter and an Unusual filter. It shows the same statuses and badges as the order page: a payment flagged Invalid is listed under Unusual, and Underpaid goes away once the customer paid the rest. The order page lists every payment, also those set aside at settlement.
+- A BananaBlocks price in another currency is refused.
+- Every unusable price answer is logged with its source and reason.
+- A price source that fails is skipped for a while that doubles after each failure in a row, up to 5 minutes. The first failure after a success skips it 10 seconds, however long ago that success was.
+- `limits` set on a service in `chainProviders` also apply to its price reads. A `limits` key on a `priceProviders` entry, which was never an option, still has no effect; one warning at start now says so: "Option `limits` has no effect in priceProviders in BSV plugin. Set `limits` on the service's chainProviders entry."
+- The log names the network at start, and Admin shows a TN badge on test payments. A key that cannot be read has no network: `bsv-doctor` shows `network: FAILED` for it, not Mainnet, and the payment check skips that provider with one log line and goes on with the others.
+- The live link log lines now read `Connected to WebSocket of ElectrumR (...)`, `Disconnected from WebSocket of ElectrumR (...)` and `Error while connecting to WebSocket of ElectrumR (...): ...`.
+- New setup check: `bsv-doctor`.
+- Any key that cannot be read gives `Invalid wallet format: {reason}`. `electrum` options errors say "must be a string" and "must be a positive integer". A payment with no session id gives "BSV requires a Medusa payment session ID."
+- The `dependencies` line is no longer needed in `medusa-config.ts`.
+- Session data has `seen_satoshis`; the example page shows a short payment at once.
+- The example page never says Transaction confirmed before a block.
+- The example page has an ADDRESS / WITH AMOUNT switch for the QR code. The QR code links to the payment link in both modes.
+- The example page has no refresh icon: the amount is re-quoted once when the countdown reaches 0, and a failed re-quote reloads the page. It reads the cart every 2 seconds until a payment is seen, then every 30 seconds, also after a failed read. The CoinGecko credit also shows on the receipt.
+- README gives the storefront `paymentInfoMap` entry.
+- A checkout in a currency no price source quotes now gets "The price feeds do not quote {currency}, so BSV cannot price an amount in it. Supported currencies: ..."
+- A checkout with a total of 0 now gets "Payment amount must be greater than 0, got {amount} {currency}".
+- A missing `xpub` now stops the start with "An xpub is required in the BSV provider's options".
+- README and the example scripts have new text for the setup steps, the gap limit and `paymentTolerance`.
+
 ## 2.0.0
 
 The data a storefront reads from the payment session changes, so this is a major version. No database migration is needed.

@@ -1,7 +1,14 @@
 import { MedusaContainer } from "@medusajs/framework/types"
 import { ContainerRegistrationKeys, MedusaError } from "@medusajs/framework/utils"
+import { createRequire } from "module"
 
-import { BsvOptions, PriceProviderName, RestChainProviderName } from "../types"
+import {
+  BsvOptions,
+  PaymentProviderKeys,
+  PriceProviderName,
+  ProviderLimits,
+  RestChainProviderName,
+} from "../types"
 import { electrumUrlProblem } from "../utils/chain/electrum-client"
 import { BsvNetwork, parseXpub, XpubError } from "../utils/xpub"
 
@@ -12,6 +19,13 @@ const MAX_PRICE_LOCK_SECONDS = 1800
 const DEFAULT_UNDERPAYMENT_TOLERANCE = 0
 const DEFAULT_OVERPAYMENT_TOLERANCE = 0.05
 const DEFAULT_WATCH_DAYS = 7
+/** From 1 minute to 14 days (1 to 20160 minutes). */
+const MIN_WATCH_DAYS = 1 / 1440
+const MAX_WATCH_DAYS = 14
+/** The monitoring period: 1440 minutes by default, from 10 to 34560. */
+const DEFAULT_MONITORING_MINUTES = 1440
+const MIN_MONITORING_MINUTES = 10
+const MAX_MONITORING_MINUTES = 34560
 export const DEFAULT_ELECTRUM_SERVERS = ["wss://sv2.satoshi.io:50004"]
 export const DEFAULT_MAX_SUBSCRIPTIONS = 1000
 
@@ -24,13 +38,16 @@ export interface Settings {
   underpaymentTolerance: number
   overpaymentTolerance: number
   watchDays: number
+  /** Minutes after the quote ran out before a full payment that has not confirmed is flagged. */
+  monitoringMinutes: number
 }
 
 export function settingsFor(options: BsvOptions): Settings {
   const configured = options.priceLockSeconds ?? DEFAULT_PRICE_LOCK_SECONDS
 
   return {
-    confirmations: options.confirmations ?? DEFAULT_CONFIRMATIONS,
+    // 0 works as 1: a payment always needs at least 1 confirmation.
+    confirmations: Math.max(1, options.confirmations ?? DEFAULT_CONFIRMATIONS),
     priceLockSeconds: Math.min(
       MAX_PRICE_LOCK_SECONDS,
       Math.max(MIN_PRICE_LOCK_SECONDS, configured)
@@ -43,8 +60,33 @@ export function settingsFor(options: BsvOptions): Settings {
         : (options.underpaymentTolerance ?? DEFAULT_UNDERPAYMENT_TOLERANCE),
     overpaymentTolerance:
       options.overpaymentTolerance ?? DEFAULT_OVERPAYMENT_TOLERANCE,
-    watchDays: options.watchDays ?? DEFAULT_WATCH_DAYS,
+    watchDays: Math.min(
+      MAX_WATCH_DAYS,
+      Math.max(MIN_WATCH_DAYS, options.watchDays ?? DEFAULT_WATCH_DAYS)
+    ),
+    monitoringMinutes: Math.min(
+      MAX_MONITORING_MINUTES,
+      Math.max(MIN_MONITORING_MINUTES, options.monitoringExpiration ?? DEFAULT_MONITORING_MINUTES)
+    ),
   }
+}
+
+/**
+ * The limits of each service in `chainProviders`, by name. A service read for
+ * prices too counts against this one limit.
+ */
+export function priceLimits(
+  options: BsvOptions
+): Partial<Record<PriceProviderName, ProviderLimits>> {
+  const limits: Partial<Record<PriceProviderName, ProviderLimits>> = {}
+
+  for (const item of options.chainProviders ?? []) {
+    if (typeof item !== "string" && item.limits && item.name !== "bitails") {
+      limits[item.name] = { ...limits[item.name], ...item.limits }
+    }
+  }
+
+  return limits
 }
 
 /**
@@ -57,13 +99,29 @@ export function deprecationWarning(options: BsvOptions): string | undefined {
     : "The `underpaymentTolerance` option is deprecated. Please use `paymentTolerance` instead."
 }
 
-/** The network the key belongs to: a `tpub` is the test network, an `xpub` is live. */
+/**
+ * The warning logged once at load when a `priceProviders` entry carries
+ * `limits`, or undefined. The key has no effect: a service read for prices
+ * counts against the limits of its `chainProviders` entry. The setting cannot
+ * work but is not fatal, so the start goes on.
+ */
+export function priceLimitsWarning(options: BsvOptions): string | undefined {
+  const list = Array.isArray(options?.priceProviders) ? (options.priceProviders as unknown[]) : []
+  const ignored = list.some(
+    (item) => item !== null && typeof item === "object" && (item as { limits?: unknown }).limits !== undefined
+  )
+
+  return ignored
+    ? "Option `limits` has no effect in priceProviders in BSV plugin. Set `limits` on the service's chainProviders entry."
+    : undefined
+}
+
+/**
+ * The network the key belongs to: a `tpub` is the test network, an `xpub` is
+ * live. A key that cannot be read throws its error; no network is guessed.
+ */
 export function networkFor(options: BsvOptions): BsvNetwork {
-  try {
-    return parseXpub(options.xpub).network
-  } catch {
-    return "main"
-  }
+  return parseXpub(options.xpub).network
 }
 
 /** The ElectrumR live line as configured: off, or the servers and the most addresses followed. */
@@ -130,7 +188,9 @@ function validateServices(
       }
     }
 
-    const limits = entry.limits as Record<string, unknown> | undefined
+    // Limits on a price source have no effect: see priceLimitsWarning.
+    const limits =
+      label === "chainProviders" ? (entry.limits as Record<string, unknown> | undefined) : undefined
 
     for (const [key, value] of Object.entries(limits ?? {})) {
       if (typeof value !== "number" || !(value > 0)) {
@@ -171,16 +231,14 @@ function validateElectrum(value: unknown): void {
     maxSubscriptions !== undefined &&
     (!Number.isInteger(maxSubscriptions) || (maxSubscriptions as number) < 1)
   ) {
-    invalid("The maxSubscriptions of the BSV provider's electrum option must be a whole number of 1 or more")
+    invalid("The maxSubscriptions of the BSV provider's electrum option must be a positive integer")
   }
 }
 
 /** Throws a plain message for an option that cannot work. Never repeats the key. */
 export function validateOptions(options: BsvOptions): void {
   if (!options || !options.xpub) {
-    invalid(
-      "An xpub is required in the BSV provider's options: the extended public key of a wallet account that only this store uses"
-    )
+    invalid("An xpub is required in the BSV provider's options")
   }
 
   try {
@@ -189,7 +247,7 @@ export function validateOptions(options: BsvOptions): void {
     invalid(
       error instanceof XpubError
         ? error.message
-        : "The xpub in the BSV provider's options is not valid"
+        : `Invalid wallet format: ${(error as Error).message}`
     )
   }
 
@@ -233,20 +291,15 @@ export function validateOptions(options: BsvOptions): void {
     invalid("The BSV provider's watchDays option must be a positive number")
   }
 
+  if (
+    options.monitoringExpiration !== undefined &&
+    (typeof options.monitoringExpiration !== "number" || !(options.monitoringExpiration > 0))
+  ) {
+    invalid("The BSV provider's monitoringExpiration option must be a positive number")
+  }
+
   validateElectrum(options.electrum)
   validateServices("chainProviders", options.chainProviders, CHAIN_NAMES)
-
-  if (options.chainProviders !== undefined) {
-    const names = new Set(
-      (options.chainProviders as unknown[]).map((item) =>
-        typeof item === "string" ? item : (item as { name: string }).name
-      )
-    )
-
-    if (names.size < 2) {
-      invalid("The BSV provider's chainProviders option needs at least two different services")
-    }
-  }
   validateServices("priceProviders", options.priceProviders, PRICE_NAMES)
 }
 
@@ -256,7 +309,42 @@ export interface BsvProviderConfig {
   options: BsvOptions
 }
 
-/** The store's BSV providers: each entry of the payment module's `providers` that resolves to this package. */
+/** A module's services, as Medusa's ModuleProvider exports them. */
+function servicesOf(exported: unknown): unknown[] {
+  const value = exported as { services?: unknown; default?: { services?: unknown } } | null
+  const services = value?.services ?? value?.default?.services
+
+  return Array.isArray(services) ? services : []
+}
+
+/** Loads a provider's `resolve` path from the project root, as Medusa does. */
+function load(resolve: string): unknown {
+  try {
+    return createRequire(`${process.cwd()}/package.json`)(resolve)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Whether a payment module entry is this plugin's provider: its `resolve`
+ * names the package, or its module exports a service whose identifier is
+ * `bsv`, the name Medusa registers it under (`pp_bsv_<id>`).
+ */
+export function isBsvResolve(resolve: unknown): boolean {
+  if (typeof resolve === "string" && resolve.includes("medusa-plugin-bsv")) {
+    return true
+  }
+
+  const exported =
+    typeof resolve === "string" ? load(resolve) : resolve && typeof resolve === "object" ? resolve : undefined
+
+  return servicesOf(exported).some(
+    (service) => (service as { identifier?: unknown } | null)?.identifier === PaymentProviderKeys.BSV
+  )
+}
+
+/** The store's BSV providers: each entry of the payment module's `providers` that is this plugin's provider. */
 export function bsvProviders(container: MedusaContainer): BsvProviderConfig[] {
   let config: { modules?: unknown } | undefined
 
@@ -287,11 +375,7 @@ export function bsvProviders(container: MedusaContainer): BsvProviderConfig[] {
       id?: unknown
       options?: BsvOptions
     }[]) {
-      if (
-        typeof provider?.resolve !== "string" ||
-        !provider.resolve.includes("medusa-plugin-bsv") ||
-        !provider.options?.xpub
-      ) {
+      if (!provider?.options?.xpub || !isBsvResolve(provider.resolve)) {
         continue
       }
 

@@ -18,8 +18,8 @@ const rest = [
   { name: "bitails", baseUrl: BITAILS },
 ] as const
 
-describe("only an explicit not-found answer counts as not found", () => {
-  it("counts two services that say the transaction is unknown, and a 404", async () => {
+describe("a transaction a service does not know or cannot read is left out", () => {
+  it("leaves out WhatsOnChain's unknown record, a BananaBlocks unknown record and a Bitails 404", async () => {
     const { fetch } = mockFetch({
       [`${WOC}/txs`]: unknown,
       [`${BB}/bsv/main/txs`]: unknown,
@@ -29,22 +29,10 @@ describe("only an explicit not-found answer counts as not found", () => {
     const result = await r.confirmTransactions([txid])
 
     expect(result.get(txid)).toEqual([])
-    expect(result.notFound!.get(txid)).toBe(3)
+    expect(result.silent!.get(txid)).toBe(3)
   })
 
-  it("does not count a rate-limited service, a failing one or a record that cannot be read", async () => {
-    const { fetch } = mockFetch({
-      [`${WOC}/txs`]: () => ({ body: [{ txid, vout: "garbage" }] }),
-      [`${BB}/bsv/main`]: () => ({ status: 429, headers: { "retry-after": "30" } }),
-      [`${BITAILS}/tx/`]: () => ({ status: 500 }),
-    })
-    const { reader: r } = reader({ providers: [...rest], fetch })
-    const result = await r.confirmTransactions([txid])
-
-    expect(result.notFound!.get(txid) ?? 0).toBe(0)
-  })
-
-  it("does not count a Bitails answer that says its output list is partial", async () => {
+  it("leaves out a Bitails answer that says its output list is partial", async () => {
     const { fetch } = mockFetch({
       [`${WOC}/txs`]: unknown,
       [`${BB}/bsv/main`]: () => ({ status: 503 }),
@@ -53,22 +41,19 @@ describe("only an explicit not-found answer counts as not found", () => {
     const { reader: r } = reader({ providers: [...rest], fetch })
     const result = await r.confirmTransactions([txid])
 
-    expect(result.notFound!.get(txid)).toBe(1)
     expect(result.get(txid)).toEqual([])
   })
 
-  it("counts one service once when it is listed twice", async () => {
-    const { fetch } = mockFetch({ [`${WOC}/txs`]: unknown })
-    const { reader: r } = reader({
-      providers: [
-        { name: "whatsonchain", baseUrl: WOC },
-        { name: "whatsonchain", baseUrl: WOC },
-      ],
-      fetch,
+  it("still reads a Bitails answer with a full output list", async () => {
+    const { fetch } = mockFetch({
+      [`${WOC}/txs`]: unknown,
+      [`${BB}/bsv/main`]: () => ({ status: 503 }),
+      [`${BITAILS}/tx/`]: () => ({ body: bitailsTx() }),
     })
+    const { reader: r } = reader({ providers: [...rest], fetch })
     const result = await r.confirmTransactions([txid])
 
-    expect(result.notFound!.get(txid)).toBe(1)
+    expect(result.get(txid)!.map((item) => item.operator)).toEqual(["bitails"])
   })
 })
 
@@ -106,6 +91,6 @@ describe("ElectrumR is not read for transactions", () => {
     const result = await make().confirmTransactions([txid])
 
     expect(server.requests.some((request) => request.method === "blockchain.transaction.get")).toBe(false)
-    expect(result.notFound!.get(txid)).toBe(1)
+    expect(result.get(txid)).toEqual([])
   })
 })

@@ -1,7 +1,7 @@
 import { MemoryStore } from "../../../../modules/bsv-payment/__tests__/memory-store"
 import { OperatorFact } from "../../utils/chain/reader"
-import { ALERT_EVENT, raiseAlert } from "../alerts"
-import { PaymentChecker, WATCH_EVERY_MS } from "../checker"
+import { ALERT_EVENT, deliverPendingAlerts, raiseAlert } from "../alerts"
+import { PaymentChecker } from "../checker"
 import { isOver } from "../ledger"
 import { deprecationWarning, settingsFor, validateOptions } from "../settings"
 import {
@@ -105,10 +105,9 @@ function setup(options: { app?: boolean; overpaymentTolerance?: number } = {}) {
   const store = new MemoryStore()
   const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn() }
   const clock = { now: NOW }
-  // What the services say about each txid: facts, and how many answered without listing it.
+  // What the services say about each txid.
   const chain = {
     facts: new Map<string, OperatorFact[]>(),
-    notFound: new Map<string, number>(),
   }
   const reader = {
     beginRun: jest.fn(),
@@ -118,8 +117,6 @@ function setup(options: { app?: boolean; overpaymentTolerance?: number } = {}) {
       const result: Map<string, OperatorFact[]> & { silent?: Map<string, number> } = new Map(
         txids.map((txid) => [txid, chain.facts.get(txid) ?? []])
       )
-
-      result.notFound = new Map(txids.map((txid) => [txid, chain.notFound.get(txid) ?? 0]))
 
       return result
     }),
@@ -169,239 +166,51 @@ async function captured(store: MemoryStore, overrides: Parameters<typeof settled
   await countOutput(store, A0, 100_000, 998, "tx1")
 }
 
-describe("M3: watch a captured payment to 6 confirmations", () => {
-  it("reads it every 2 minutes until 6 confirmations, then stops", async () => {
+describe("M3: a captured payment is no longer read", () => {
+  it("does not read a settled payment by transaction id: reading stops at settlement", async () => {
     const { store, clock, chain, reader, checker, fact } = setup()
 
     await captured(store)
     chain.facts.set("tx1", fact("tx1", 3))
-    await checker().run()
-
-    expect(reader.confirmTransactions).toHaveBeenCalledTimes(1)
-    expect((await store.getAddress(A0))!.watch_done_at).toBeNull()
-
-    // Inside two minutes it is not read again.
-    clock.now += WATCH_EVERY_MS - 1000
-    await checker().run()
-    expect(reader.confirmTransactions).toHaveBeenCalledTimes(1)
-
-    clock.now += 1000
-    chain.facts.set("tx1", fact("tx1", 5))
-    await checker().run()
-    expect(reader.confirmTransactions).toHaveBeenCalledTimes(2)
-    expect((await store.getAddress(A0))!.watch_done_at).toBeNull()
-
-    clock.now += WATCH_EVERY_MS
-    chain.facts.set("tx1", fact("tx1", 6))
-    await checker().run()
-    expect((await store.getAddress(A0))!.watch_done_at).toBe(clock.now)
-
-    clock.now += 10 * WATCH_EVERY_MS
-    await checker().run()
-    expect(reader.confirmTransactions).toHaveBeenCalledTimes(3)
-  })
-
-  it("watches a payment a real authorization reported as captured, which leaves captured_at empty", async () => {
-    const { store, reader, chain, checker, fact } = setup()
-    const { provider } = buildProvider({}, { store })
-
-    await seed(store, settledRow({ session_id: "payses_1", txid: "tx1" }))
-    await countOutput(store, A0, 100_000, 998, "tx1")
-
-    // Medusa asks the provider to authorize; the answer CAPTURED means it never calls capturePayment.
-    const authorized = await provider.authorizePayment(sessionInput() as any)
-
-    expect(authorized.status).toBe("captured")
-    expect((await store.getAddress(A0))!.captured_at).toBeNull()
-
-    chain.facts.set("tx1", fact("tx1", 7))
-    await checker().run()
-
-    expect(reader.confirmTransactions).toHaveBeenCalledTimes(1)
-    expect((await store.getAddress(A0))!.watch_done_at).toBe(NOW)
-    expect((reader.confirmTransactions as jest.Mock).mock.calls[0][1]).toBeUndefined()
-  })
-
-  it("does not watch a row that is not settled, and never changes Medusa's status", async () => {
-    const { store, reader, chain, checker } = setup()
-
-    await seed(store, row({ status: "in_progress" }))
-    await countOutput(store, A0, 100_000, 998, "tx1")
-    await checker().run()
-    expect(reader.confirmTransactions).not.toHaveBeenCalled()
-
-    await store.updateAddress(A0, { status: "settled", settled_at: NOW - 600_000, paid_satoshis: 100_000, captured_at: NOW - 1000 })
-    chain.notFound.set("tx1", 2)
-
-    for (let i = 0; i < 3; i += 1) {
-      await store.updateAddress(A0, { last_watch_at: null })
-      await checker().run()
-    }
-
-    const after = (await store.getAddress(A0))!
-
-    expect(after.invalid_at).not.toBeNull()
-    expect(after.status).toBe("settled")
-    expect(after.captured_at).toBe(NOW - 1000)
-    expect(after.paid_satoshis).toBe(100_000)
-  })
-
-  it("reads all due rows in one batched call", async () => {
-    const { store, reader, chain, checker, fact } = setup()
-
-    for (const index of [0, 1, 2]) {
-      await seed(
-        store,
-        settledRow({ id: addressAt(index), derivation_index: index, idempotency_key: `payses_${index}`, txid: `tx${index}` })
-      )
-      await countOutput(store, addressAt(index), 100_000, 998, `tx${index}`)
-      chain.facts.set(`tx${index}`, fact(`tx${index}`, 3))
-    }
-
-    await checker().run()
-
-    expect(reader.confirmTransactions).toHaveBeenCalledTimes(1)
-    expect((reader.confirmTransactions as jest.Mock).mock.calls[0][0].sort()).toEqual(["tx0", "tx1", "tx2"])
-  })
-
-  it("logs once, and goes on, when the watch cannot read the database (not migrated)", async () => {
-    const { store, logger, checker } = setup()
-
-    ;(store as any).watchedPayments = jest.fn().mockRejectedValue(new Error('column "watch_done_at" does not exist'))
-    await checker().run()
-    await checker().run()
-
-    const warned = logger.warn.mock.calls.filter((call) => /db:migrate/.test(call[0]))
-
-    expect(warned).toHaveLength(1)
-  })
-
-  it("clears the count when the transaction is found again before the third read", async () => {
-    const { store, clock, chain, bus, checker, fact } = setup()
-
-    await captured(store)
-    chain.notFound.set("tx1", 2)
-    await checker().run()
-    clock.now += WATCH_EVERY_MS
-    await checker().run()
-    expect((await store.getAddress(A0))!.missing_reads).toBe(2)
-
-    chain.facts.set("tx1", fact("tx1", 4))
-    clock.now += WATCH_EVERY_MS
-    await checker().run()
-
-    const after = (await store.getAddress(A0))!
-
-    expect(after.missing_reads).toBe(0)
-    expect(after.invalid_at).toBeNull()
-    expect(bus.emit).not.toHaveBeenCalled()
-  })
-
-  it("marks a payment invalid after 3 reads at least 2 minutes apart that two services answered with not found", async () => {
-    const { store, clock, chain, logger, bus, checker, emitted } = setup()
-
-    await captured(store)
-    chain.notFound.set("tx1", 2)
-
-    await checker().run()
-    clock.now += WATCH_EVERY_MS
-    await checker().run()
-    expect((await store.getAddress(A0))!.invalid_at).toBeNull()
-
-    clock.now += WATCH_EVERY_MS
-    await checker().run()
-
-    const flagged = (await store.getAddress(A0))!
-
-    expect(flagged.invalid_at).toBe(clock.now)
-    // The flag is announced so the session mirror and the order widget see it, without touching what times Medusa's own work.
-    expect(emitted).toEqual([A0])
-    expect(flagged.observed_seq).toBe(0)
-    expect(flagged.observed_at).toBeNull()
-    expect(logger.warn).toHaveBeenCalledWith(
-      "Money that paid this order left the chain (BSV payment session payses_1): do not ship it until the order page shows it paid again."
-    )
-    expect(bus.emit).toHaveBeenCalledWith({
-      name: ALERT_EVENT,
-      data: {
-        provider_id: "bsv_bsv",
-        kind: "invalid",
-        address: A0,
-        satoshis: 100_000,
-        txid: "tx1",
-        cart_id: null,
-        order_id: null,
-      },
-    })
-
-    // Reads go on, and the alert is not raised again.
-    clock.now += WATCH_EVERY_MS
-    await checker().run()
-    expect(bus.emit).toHaveBeenCalledTimes(1)
-    expect(logger.warn).toHaveBeenCalledTimes(1)
-  })
-
-  it("does not call a transaction gone when only one service answered not found", async () => {
-    const { store, clock, chain, checker } = setup()
-
-    await captured(store)
-    chain.notFound.set("tx1", 1)
 
     for (let i = 0; i < 4; i += 1) {
       await checker().run()
-      clock.now += WATCH_EVERY_MS
+      clock.now += 2 * 60 * 1000
     }
 
-    const after = (await store.getAddress(A0))!
-
-    expect(after.missing_reads).toBe(0)
-    expect(after.invalid_at).toBeNull()
+    expect(reader.confirmTransactions).not.toHaveBeenCalled()
+    expect((await store.getAddress(A0))!.status).toBe("settled")
   })
 
-  it("clears the flag and logs it when the transaction is found again, and can flag it again later", async () => {
-    const { store, clock, chain, logger, bus, checker, fact, emitted } = setup()
+  it("raises nothing and changes nothing when no service finds the transaction of a captured payment", async () => {
+    const { store, clock, reader, bus, logger, checker, emitted } = setup()
 
-    await captured(store)
-    chain.notFound.set("tx1", 2)
+    await captured(store, { captured_at: NOW - 60_000 })
 
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       await checker().run()
-      clock.now += WATCH_EVERY_MS
+      clock.now += 3 * 60 * 1000
     }
 
-    expect((await store.getAddress(A0))!.invalid_at).not.toBeNull()
-
-    chain.facts.set("tx1", fact("tx1", 2))
-    await checker().run()
-
-    const cleared = (await store.getAddress(A0))!
-
-    expect(cleared.invalid_at).toBeNull()
-    expect(cleared.missing_reads).toBe(0)
-    expect(cleared.observed_seq).toBe(0)
-    expect(emitted).toEqual([A0, A0])
-    expect(logger.info).toHaveBeenCalledWith("BSV payment session payses_1 is paid in full again.")
-
-    chain.facts.delete("tx1")
-
-    for (let i = 0; i < 3; i += 1) {
-      clock.now += WATCH_EVERY_MS
-      await checker().run()
-    }
-
-    expect((await store.getAddress(A0))!.invalid_at).not.toBeNull()
-    expect(bus.emit).toHaveBeenCalledTimes(2)
+    expect(reader.confirmTransactions).not.toHaveBeenCalled()
+    expect(bus.emit).not.toHaveBeenCalled()
+    expect(logger.warn).not.toHaveBeenCalled()
+    expect(emitted).toEqual([])
+    expect(await store.getAddress(A0)).toEqual(
+      expect.objectContaining({ status: "settled", captured_at: NOW - 60_000 })
+    )
   })
 
-  it("shows the invalid state in the session data", async () => {
+  it("keeps the deprecated invalid field of the session data, always false, as 2.0.0 storefronts read it", async () => {
     const { provider, store } = buildProvider()
 
-    await seed(store, settledRow({ invalid_at: NOW }))
+    await seed(store, settledRow())
+    await countOutput(store, A0, 100_000, 998, "tx1")
 
-    const { data } = await (provider as any).sessionData_("payses_1")
+    const { data } = await provider.retrievePayment(sessionInput() as any)
 
-    expect(data.invalid).toBe(true)
-    expect(data.payments[0]).not.toHaveProperty("invalid")
+    expect(data!.invalid).toBe(false)
+    expect(data!.payments[0]).not.toHaveProperty("invalid")
   })
 })
 
@@ -442,10 +251,10 @@ describe("M4: alerts", () => {
 
     await raiseAlert(
       { provider: "bsv_bsv", store, logger, app: () => ({ resolve: () => bus }) },
-      { ...alert, kind: "invalid", message: "left the chain", level: "warn" }
+      { ...alert, kind: "failed_to_confirm", message: "failed to confirm on time", level: "warn" }
     )
 
-    expect(logger.warn).toHaveBeenCalledWith("left the chain")
+    expect(logger.warn).toHaveBeenCalledWith("failed to confirm on time")
     expect(logger.error).not.toHaveBeenCalled()
   })
 
@@ -466,19 +275,18 @@ describe("M4: alerts", () => {
     expect(logger.error).toHaveBeenCalledWith(alert.message)
   })
 
-  it("does not claim an alert it cannot deliver, so it goes out in full later", async () => {
+  it("keeps an alert it cannot deliver pending, logged once, and the job sends it later", async () => {
     const { store, logger, bus } = setup()
     const none = { provider: "bsv_bsv", store, logger, app: () => undefined }
 
     await expect(raiseAlert(none, alert)).resolves.toBe(true)
-    await expect(raiseAlert(none, alert)).resolves.toBe(true)
-    expect(logger.error).toHaveBeenCalledTimes(2)
+    await expect(raiseAlert(none, alert)).resolves.toBe(false)
+    expect(logger.error).toHaveBeenCalledTimes(1)
     expect(bus.emit).not.toHaveBeenCalled()
 
-    const later = { ...none, app: () => ({ resolve: () => bus }) }
+    await deliverPendingAlerts(store, { resolve: () => bus } as never, logger)
+    await deliverPendingAlerts(store, { resolve: () => bus } as never, logger)
 
-    await expect(raiseAlert(later, alert)).resolves.toBe(true)
-    await expect(raiseAlert(later, alert)).resolves.toBe(false)
     expect(bus.emit).toHaveBeenCalledTimes(1)
   })
 

@@ -1,13 +1,18 @@
 import { MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
 import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
 
-import { adminOrderView, OrderSession } from "../../../../../providers/bsv/core/admin-view"
+import {
+  adminOrderView,
+  OrderSession,
+  providerSettings,
+} from "../../../../../providers/bsv/core/admin-view"
 import { bindContainer, sharedStore } from "../../../../../providers/bsv/core/runtime"
 
 /**
  * The BSV payment sessions of an order, with the lists the order page in
- * Admin shows: the outputs of each address and the money that arrived late.
- * Only signed-in admin users can call it.
+ * Admin shows: every output of each address, counted and set aside, and the
+ * monitoring date of each address from its provider's options. Only
+ * signed-in admin users can call it.
  */
 export const GET = async (req: MedusaRequest, res: MedusaResponse) => {
   bindContainer(req.scope)
@@ -27,5 +32,7 @@ export const GET = async (req: MedusaRequest, res: MedusaResponse) => {
       collection?.payment_sessions ?? []
   )
 
-  res.json({ sessions: await adminOrderView(sharedStore(), sessions) })
+  res.json({
+    sessions: await adminOrderView(sharedStore(), sessions, providerSettings(req.scope as never)),
+  })
 }

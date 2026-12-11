@@ -7,22 +7,25 @@ import woc from "../__fixtures__/woc-exchangerate.json"
 const BB = "http://bb.test/api/v1"
 const WOC = "http://woc.test/v1/bsv/main"
 
-const make = (handlers: any, providers?: any) => {
+const make = (handlers: any, providers?: any, limits?: any) => {
   const time = clock()
   const { fetch, calls } = mockFetch(handlers)
+  const store = new MemoryStore()
+  const logger = { error: jest.fn() }
   const client = new RateClient({
     providers: providers ?? [
       { name: "bananablocks", baseUrl: BB },
       { name: "whatsonchain", baseUrl: WOC },
     ],
-    store: new MemoryStore(),
+    store,
     fetch,
     now: time.now,
     sleep: time.sleep,
-    logger: { warn: jest.fn() },
+    logger,
+    limits,
   })
 
-  return { client, calls, time }
+  return { client, calls, time, store, logger }
 }
 
 const bbReply = (time: { now: () => number }, rate = 23.1, ageMs = 0) => ({
@@ -60,6 +63,22 @@ describe("RateClient", () => {
     const rate = await client.getRate("usd")
 
     expect(rate).toEqual({ price: 27.055, source: "whatsonchain", time: expect.any(Number) })
+  })
+
+  it("refuses a BananaBlocks rate in another currency than the one asked, and asks the next source", async () => {
+    const holder: { t?: { now: () => number } } = {}
+    const { client, time, logger } = make({
+      [`${BB}/exchangerate`]: () => bbReply(holder.t!),
+      [`${WOC}/exchangerate`]: () => wocReply(holder.t!),
+    })
+
+    holder.t = time
+
+    expect((await client.getRate("usd")).source).toBe("whatsonchain")
+    expect(logger.error).toHaveBeenCalledWith(
+      "The bananablocks price source did not answer: Exchange rate not found (BSVUSD)"
+    )
+    expect((await client.getRate("eur")).price).toBe(23.1)
   })
 
   it("does not ask WhatsOnChain for another currency than USD", async () => {
@@ -130,28 +149,176 @@ describe("RateClient", () => {
     await expect(garbage.client.getRate("eur")).rejects.toBeInstanceOf(PriceUnavailableError)
   })
 
-  it("keeps BananaBlocks quiet for a minute after rate limit exceeded", async () => {
-    const holder: { t?: { now: () => number } } = {}
-    const { client, calls, time } = make({
-      [`${BB}/exchangerate`]: () => ({ status: 429, body: { error: "rate limit exceeded" } }),
-      [`${WOC}/exchangerate`]: () => wocReply(holder.t!),
+  it("writes one error line for each source that gives no rate", async () => {
+    const { client, logger } = make({
+      [`${BB}/exchangerate`]: () => ({ status: 503 }),
+      [`${WOC}/exchangerate`]: () => ({ body: "<html>" }),
     })
-    const bbCalls = () => calls.filter((call) => call.url.startsWith(BB)).length
+
+    await expect(client.getRate("usd")).rejects.toBeInstanceOf(PriceUnavailableError)
+    expect(logger.error.mock.calls.map(([line]) => line)).toEqual([
+      "The bananablocks price source did not answer: The data service answered 503 (BSVUSD)",
+      "The whatsonchain price source did not answer: Could not decode json|Exchange rate not found (BSVUSD)",
+    ])
+  })
+
+  it("shares the limits of a service's chainProviders entry with its price reads", () => {
+    const windows = (client: RateClient) => (client as any).sources[0].guard.windows
+
+    expect(windows(make({}, ["whatsonchain"], { whatsonchain: { perSecond: 10 } }).client)).toEqual([
+      expect.objectContaining({ spanMs: 1000, limit: 10 }),
+    ])
+    expect(windows(make({}, ["whatsonchain"]).client)).toEqual([
+      expect.objectContaining({ spanMs: 1000, limit: 1 }),
+    ])
+  })
+})
+
+describe("price source backoff", () => {
+  const CG = "http://cg.test/api/v3"
+  const ROW = "backoff:price:coingecko"
+
+  const setup = () => {
+    const state = { status: 429, ageMs: 0 }
+    const holder: { t?: { now: () => number } } = {}
+    const made = make(
+      {
+        [`${CG}/simple/price`]: () =>
+          state.status === 200
+            ? {
+                body: {
+                  "bitcoin-cash-sv": {
+                    usd: 21.5,
+                    last_updated_at: Math.floor((holder.t!.now() - state.ageMs) / 1000),
+                  },
+                },
+              }
+            : { status: state.status },
+      },
+      [{ name: "coingecko", baseUrl: CG }]
+    )
+
+    holder.t = made.time
+
+    const cgCalls = () => made.calls.length
+    const ask = async () => {
+      ;(made.client as any).cache.clear()
+      await made.client.getRate("usd").catch(() => undefined)
+    }
+    const backoff = async () => {
+      const row = await made.store.getWindow(ROW)
+
+      return row
+        ? { seconds: Number(row.value), skipMs: row.until === null ? 0 : row.until - made.time.now() }
+        : undefined
+    }
+
+    return { ...made, state, cgCalls, ask, backoff }
+  }
+
+  it("skips a source 5 s after a first failure, then 10 s, then 20 s", async () => {
+    const { ask, cgCalls, backoff, time } = setup()
+
+    await ask()
+    expect(await backoff()).toEqual({ seconds: 5, skipMs: 5000 })
+
+    time.state.now += 4_999
+    await ask()
+    expect(cgCalls()).toBe(1)
+
+    time.state.now += 1
+    await ask()
+    expect(cgCalls()).toBe(2)
+    expect(await backoff()).toEqual({ seconds: 10, skipMs: 10_000 })
+
+    time.state.now += 10_000
+    await ask()
+    expect(await backoff()).toEqual({ seconds: 20, skipMs: 20_000 })
+  })
+
+  it("after a success, a failure skips the source 10 s", async () => {
+    const { ask, backoff, state, time } = setup()
+
+    state.status = 200
+    await ask()
+    expect(await backoff()).toEqual({ seconds: 5, skipMs: 0 })
+
+    state.status = 429
+    time.state.now += 61_000
+    await ask()
+    expect(await backoff()).toEqual({ seconds: 10, skipMs: 10_000 })
+  })
+
+  it("still skips the source 10 s when it fails days after its last success", async () => {
+    const { ask, backoff, state, store, time } = setup()
+
+    state.status = 200
+    await ask()
+
+    time.state.now += 3 * 24 * 60 * 60 * 1000
+    await store.purgeWindows(time.now() - 2 * 24 * 60 * 60 * 1000)
+
+    state.status = 429
+    await ask()
+    expect(await backoff()).toEqual({ seconds: 10, skipMs: 10_000 })
+  })
+
+  it("stops at 5 minutes after 10 failures in a row", async () => {
+    const { ask, backoff, time } = setup()
+
+    for (let i = 0; i < 10; i++) {
+      await ask()
+      time.state.now += 301_000
+    }
+
+    expect((await backoff())!.seconds).toBe(300)
+  })
+
+  it("leaves the backoff alone for a stale answer", async () => {
+    const { ask, backoff, state, store, time } = setup()
+
+    state.status = 200
+    await ask()
+
+    const before = await store.getWindow(ROW)
+
+    state.ageMs = 11 * 60_000
+    time.state.now += 61_000
+    await ask()
+
+    expect(await store.getWindow(ROW)).toEqual(before)
+    expect((await backoff())!.seconds).toBe(5)
+  })
+
+  it("skips BananaBlocks 10 s, not a minute, after a busy 429 that follows a success", async () => {
+    const holder: { t?: { now: () => number } } = {}
+    let status = 200
+    const { client, calls, time, store } = make(
+      {
+        [`${BB}/exchangerate`]: () =>
+          status === 200 ? bbReply(holder.t!) : { status: 429, body: { error: "server busy" } },
+      },
+      [{ name: "bananablocks", baseUrl: BB }]
+    )
 
     holder.t = time
+    await client.getRate("eur")
 
-    await client.getRate("usd")
+    status = 429
     ;(client as any).cache.clear()
-    time.state.now += 30_000
-    await client.getRate("usd")
+    time.state.now += 61_000
+    await client.getRate("eur").catch(() => undefined)
 
-    expect(bbCalls()).toBe(1)
+    const row = await store.getWindow("backoff:price:bananablocks")
 
+    expect(row).toEqual(expect.objectContaining({ value: "10", until: time.now() + 10_000 }))
+
+    status = 200
+    time.state.now += 10_000
     ;(client as any).cache.clear()
-    time.state.now += 31_000
-    await client.getRate("usd")
+    await client.getRate("eur")
 
-    expect(bbCalls()).toBe(2)
+    expect(calls.length).toBeGreaterThanOrEqual(3)
   })
 })
 
@@ -166,7 +333,7 @@ describe("CoinGecko", () => {
       "https://api.coingecko.com/api/v3/simple/price": () => ({ status: 503 }),
       "https://bananablocks.com/api/v1/exchangerate": () => ({ status: 503 }),
     })
-    const client = new RateClient({ store: new MemoryStore(), fetch, logger: { warn: jest.fn() } })
+    const client = new RateClient({ store: new MemoryStore(), fetch, logger: { error: jest.fn() } })
 
     await expect(client.getRate("eur")).rejects.toBeInstanceOf(PriceUnavailableError)
     expect(calls.map((call) => call.url.split("?")[0])).toEqual([
@@ -214,17 +381,21 @@ describe("CoinGecko", () => {
 
   it("falls back to BananaBlocks when CoinGecko is down or its answer is stale", async () => {
     const holder: { t?: { now: () => number } } = {}
-    const { client, time } = make(
+    const { client, time, logger } = make(
       {
         [`${CG}/simple/price`]: () => cgReply(holder.t!, 21.5, 11 * 60_000),
-        [`${BB}/exchangerate`]: () => bbReply(holder.t!),
+        [`${BB}/exchangerate`]: () => ({ body: { ...bbReply(holder.t!).body, currency: "USD" } }),
       },
       [{ name: "coingecko", baseUrl: CG }, { name: "bananablocks", baseUrl: BB }]
     )
 
     holder.t = time
 
-    expect((await client.getRate("eur")).source).toBe("bananablocks")
+    expect((await client.getRate("usd")).source).toBe("bananablocks")
+    expect(logger.error).toHaveBeenCalledTimes(1)
+    expect(logger.error).toHaveBeenCalledWith(
+      "The coingecko price source did not answer: Exchange rate is stale (BSVUSD)"
+    )
   })
 
   it("quotes more currencies than BananaBlocks does, and refuses one nobody quotes", () => {

@@ -217,7 +217,12 @@ export class PaymentListener {
   }
 
   private failed_(error: unknown): void {
-    this.deps.logger.debug?.(`Live payment detection hit an error: ${(error as Error)?.message}. The 15 second check covers payments meanwhile.`)
+    this.deps.logger.debug?.(`Error while connecting to WebSocket of ElectrumR (${this.url_()}): ${(error as Error)?.message}`)
+  }
+
+  /** The server of the link, as named in the listener's log lines. */
+  private url_(): string {
+    return this.link_?.url ?? this.deps.servers.join(", ")
   }
 
   /** The holder's own timer: renews, or lets go the moment it cannot. */
@@ -235,9 +240,7 @@ export class PaymentListener {
       )
 
       if (!renewed) {
-        this.deps.logger.debug?.(
-          "Live payment detection was taken over by another process. This one closed its link."
-        )
+        this.deps.logger.debug?.(`Disconnected from WebSocket of ElectrumR (${this.url_()})`)
         this.release_()
 
         return
@@ -247,9 +250,7 @@ export class PaymentListener {
     } catch (error) {
       // A lease that could not be renewed for its whole length may be someone else's by now.
       if (this.now() - this.lastRenew >= this.timing.leaseTtlMs) {
-        this.deps.logger.debug?.(
-          `Live payment detection could not renew its lease and closed its link: ${(error as Error).message}`
-        )
+        this.deps.logger.debug?.(`Error while connecting to WebSocket of ElectrumR (${this.url_()}): ${(error as Error).message}`)
         this.release_()
       }
     }
@@ -326,9 +327,7 @@ export class PaymentListener {
 
       if (!this.lostLogged) {
         this.lostLogged = true
-        this.deps.logger.warn(
-          "Live payment detection lost its link to the ElectrumR server. It reconnects by itself, and the 15 second check covers payments meanwhile."
-        )
+        this.deps.logger.warn(`Disconnected from WebSocket of ElectrumR (${client.url})`)
       }
     })
     client.on("reconnected", () => {
@@ -359,7 +358,7 @@ export class PaymentListener {
       this.downSince ??= this.now()
       this.lostLogged = true
       this.deps.logger.warn(
-        `Live payment detection could not reach the ElectrumR server (${(error as Error).message}). It tries again by itself, and the 15 second check covers payments meanwhile.`
+        `Error while connecting to WebSocket of ElectrumR (${client.url}): ${(error as Error).message}`
       )
     }
   }
@@ -486,7 +485,7 @@ export class PaymentListener {
 
       await this.follow_(client, toFollow)
     } catch (error) {
-      this.deps.logger.debug?.(`Live payment detection could not update its list: ${(error as Error).message}`)
+      this.deps.logger.debug?.(`Error while connecting to WebSocket of ElectrumR (${this.url_()}): ${(error as Error).message}`)
     } finally {
       this.syncing = false
     }
@@ -505,9 +504,7 @@ export class PaymentListener {
       item.live = false
     })
 
-    this.deps.logger.info(
-      `Live payment detection is connected to ${client.url} (${client.serverVersion || "ElectrumR"}, protocol ${client.protocol}).`
-    )
+    this.deps.logger.info(`Connected to WebSocket of ElectrumR (${client.url})`)
   }
 
   /** Follows the newest block on the link. Tried again at every sync until it works. */
@@ -609,9 +606,7 @@ export class PaymentListener {
   private async afterError_(error: unknown): Promise<boolean> {
     if (error instanceof ElectrumError && error.kind === "server" && error.code === -32000) {
       if (this.now() >= this.pausedUntil) {
-        this.deps.logger.debug?.(
-          "The ElectrumR server says the session allowance is used up. Live payment detection waits a minute. The 15 second check covers payments meanwhile."
-        )
+        this.deps.logger.debug?.(`Error while connecting to WebSocket of ElectrumR (${this.url_()}): ${error.message}`)
       }
 
       this.pausedUntil = this.now() + this.timing.allowancePauseMs
@@ -665,7 +660,7 @@ export class PaymentListener {
         await this.wake_(progressing)
       }
     } catch (error) {
-      this.deps.logger.debug?.(`Live payment detection could not look at a new block: ${(error as Error).message}`)
+      this.deps.logger.debug?.(`Error while connecting to WebSocket of ElectrumR (${this.url_()}): ${(error as Error).message}`)
     }
   }
 
@@ -674,7 +669,7 @@ export class PaymentListener {
     try {
       await this.deps.store.nudge(addresses)
     } catch (error) {
-      this.deps.logger.debug?.(`Live payment detection could not mark a row: ${(error as Error).message}`)
+      this.deps.logger.debug?.(`Error while connecting to WebSocket of ElectrumR (${this.url_()}): ${(error as Error).message}`)
     }
 
     for (const address of addresses) {

@@ -435,7 +435,11 @@ describe("PaymentListener", () => {
     const listener = make({ logger: target })
 
     await listener.ensure()
-    await until(() => target.debug.mock.calls.some(([text]) => /allowance is used up/.test(String(text))))
+    await until(() =>
+      target.debug.mock.calls.some(([text]) =>
+        String(text) === `Error while connecting to WebSocket of ElectrumR (${electrum.url}): Rate limit exceeded`
+      )
+    )
     expect(target.warn).not.toHaveBeenCalled()
     await wait(250)
 
@@ -485,10 +489,18 @@ describe("PaymentListener", () => {
 
     await listener.ensure()
     expect(listener.isHolding).toBe(true)
-    await until(() => target.warn.mock.calls.some(([text]) => /could not reach/.test(String(text))), 5000, "the warning")
+    await until(
+      () =>
+        target.warn.mock.calls.some(([text]) =>
+          String(text).startsWith(`Error while connecting to WebSocket of ElectrumR (ws://127.0.0.1:${port}): `)
+        ),
+      5000,
+      "the warning"
+    )
 
     electrum = await startElectrum(port)
     await until(() => electrum.followed.size === 1, 5000, "the link to come up by itself")
+    expect(target.info).toHaveBeenCalledWith(`Connected to WebSocket of ElectrumR (ws://127.0.0.1:${port})`)
   })
 
   describe("following the newest block", () => {
@@ -565,7 +577,8 @@ describe("PaymentListener", () => {
     const second = await startElectrum()
     const port = electrum.port
     const target = logger()
-    const lost = () => target.warn.mock.calls.filter(([text]) => /lost its link/.test(String(text))).length
+    const lost = () =>
+      target.warn.mock.calls.filter(([text]) => /^Disconnected from WebSocket of ElectrumR \(ws:\/\/127\.0\.0\.1:\d+\)$/.test(String(text))).length
     const listener = make({ servers: [electrum.url, second.url], logger: target })
 
     try {
@@ -606,7 +619,11 @@ describe("PaymentListener", () => {
       })
 
       await listener.ensure()
-      await until(() => target.debug.mock.calls.some(([text]) => /hit an error: boom/.test(String(text))))
+      await until(() =>
+        target.debug.mock.calls.some(([text]) =>
+          /^Error while connecting to WebSocket of ElectrumR \(ws:\/\/127\.0\.0\.1:\d+\): boom$/.test(String(text))
+        )
+      )
       expect(target.warn).not.toHaveBeenCalled()
       await wait(50)
       expect(unhandled).not.toHaveBeenCalled()

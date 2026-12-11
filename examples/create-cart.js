@@ -46,7 +46,7 @@ async function main() {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ email: ADMIN_EMAIL, password: ADMIN_PASSWORD }),
   })
-  if (!auth.token) die(`Admin login to ${MEDUSA} failed. Set MEDUSA_URL, ADMIN_EMAIL and ADMIN_PASSWORD.`, auth)
+  if (!auth.token) die("Admin login failed. Check ADMIN_EMAIL / ADMIN_PASSWORD.", auth)
 
   const keys = await json(`${MEDUSA}/admin/api-keys?type=publishable&limit=1`, {
     headers: { Authorization: `Bearer ${auth.token}` },
@@ -70,7 +70,7 @@ async function main() {
   }
   if (!REGION_ID && regions.length > 1) {
     console.log(
-      `Note: ${regions.length} regions exist, so the first is used. ` +
+      `Note: ${regions.length} regions exist; using the first. ` +
         "Set REGION_ID to choose another."
     )
   }
@@ -148,7 +148,7 @@ async function main() {
     })
     console.log(`shipping: ${shipping_options[0].name}`)
   } else {
-    console.log("WARNING: No shipping options for this region, so the order may not complete.")
+    console.log("WARNING: No shipping options for this region. The order may not be completable.")
   }
 
   const { payment_collection } = await json(`${MEDUSA}/store/payment-collections`, {

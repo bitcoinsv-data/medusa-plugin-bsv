@@ -117,10 +117,6 @@ export const row = (overrides: Partial<AddressRow> = {}): AddressRow => ({
   last_emitted_at: null,
   observed_at: null,
   requote_pending: false,
-  last_watch_at: null,
-  watch_done_at: null,
-  missing_reads: 0,
-  invalid_at: null,
   ...overrides,
 })
 

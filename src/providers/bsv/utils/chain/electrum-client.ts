@@ -81,7 +81,7 @@ const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"])
  */
 export function electrumUrlProblem(value: unknown): string | undefined {
   if (typeof value !== "string") {
-    return "must be a text"
+    return "must be a string"
   }
 
   let url: URL
@@ -118,8 +118,8 @@ export function backoffDelay(
 }
 
 /**
- * Electrum protocol over one WebSocket, after the client class of the
- * ElectrumR guide: requests resolve by id, batches are one message, notices
+ * Electrum protocol over one WebSocket: requests resolve by id, batches are
+ * one message, notices
  * go to listeners, and a ping every minute keeps the session open and finds a
  * link that died silently. Emits `reconnected` after a lost link was opened
  * again and `close` whenever a link ends. Every timer is `unref`ed.

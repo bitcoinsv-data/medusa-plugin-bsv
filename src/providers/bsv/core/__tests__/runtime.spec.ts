@@ -55,7 +55,31 @@ describe("runtime", () => {
     expect((globalThis as any)[RUNTIME].connection).toBe(first)
   })
 
-  it("explains what to do when no connection was handed over", () => {
-    expect(() => sharedStore()).toThrow(/dependencies/)
+  it("binds the connection Medusa registers on every module's container, with no dependencies in the config", () => {
+    const { createMedusaContainer } = require("@medusajs/framework/utils")
+    const { asFunction, asValue } = require("awilix")
+    const connection = knexLike()
+    const app = createMedusaContainer()
+
+    app.register("__pg_connection__", asValue(connection))
+
+    // As Medusa's module loader builds the payment module's container.
+    const local = createMedusaContainer()
+
+    local.register(
+      "__pg_connection__",
+      asFunction(() => app.resolve("__pg_connection__", { allowUnregistered: true }))
+    )
+
+    bindContainer(local.cradle)
+
+    expect(hasConnection()).toBe(true)
+    expect(sharedStore()).toBeDefined()
+  })
+
+  it("says what is missing when no connection was handed over", () => {
+    expect(() => sharedStore()).toThrow(
+      "The BSV payment plugin has not been handed Medusa's database connection."
+    )
   })
 })

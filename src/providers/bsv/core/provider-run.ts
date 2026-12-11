@@ -7,7 +7,6 @@ import { BSV_PAYMENT_EVENT } from "../../../subscribers/bsv-payment-observed"
 import { BsvOptions } from "../types"
 import { ElectrumClient } from "../utils/chain/electrum-client"
 import { ChainReader } from "../utils/chain/reader"
-import { RateClient } from "../utils/rates"
 import { parseXpub } from "../utils/xpub"
 import { PaymentChecker } from "./checker"
 import { electrumFor, networkFor, settingsFor } from "./settings"
@@ -44,9 +43,9 @@ export function setLiveLink(hookName: string, client: ElectrumClient | undefined
   }
 }
 
-const shared = new Map<string, { reader: ChainReader; rates: RateClient }>()
+const shared = new Map<string, { reader: ChainReader }>()
 
-/** The reader and the rate client of a provider, built once per process. */
+/** The chain reader of a provider, built once per process. */
 export function sharedParts(provider: ProviderSetup, store: BsvStore, logger: Logger) {
   let parts = shared.get(provider.hookName)
 
@@ -60,11 +59,6 @@ export function sharedParts(provider: ProviderSetup, store: BsvStore, logger: Lo
         store,
         logger,
       }),
-      rates: new RateClient({
-        providers: provider.options.priceProviders,
-        store,
-        logger,
-      }),
     }
     shared.set(provider.hookName, parts)
   }
@@ -72,12 +66,16 @@ export function sharedParts(provider: ProviderSetup, store: BsvStore, logger: Lo
   return parts
 }
 
-/** The checker of a provider, announcing through Medusa's event bus like the job does. */
+/**
+ * The checker of a provider, announcing through Medusa's event bus like the
+ * job does. It also reads the addresses of the earlier keys it handed out.
+ */
 export function checkerFor(
   container: MedusaContainer,
   provider: ProviderSetup,
   store: BsvStore,
-  logger: Logger
+  logger: Logger,
+  retiredXpubIds: string[] = []
 ): { checker: PaymentChecker; reader: ChainReader } {
   const parts = sharedParts(provider, store, logger)
   const xpub = parseXpub(provider.options.xpub)
@@ -97,6 +95,7 @@ export function checkerFor(
     checker: new PaymentChecker({
       provider: provider.hookName,
       xpubId: xpub.id,
+      retiredXpubIds,
       store,
       reader: parts.reader,
       settings: settingsFor(provider.options),

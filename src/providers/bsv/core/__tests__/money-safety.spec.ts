@@ -17,6 +17,7 @@ import {
   buildRates,
   row,
   seed,
+  sessionInput,
   settledRow,
   truthfulOperators,
 } from "./helpers"
@@ -238,7 +239,7 @@ describe("money safety", () => {
     ).rejects.toThrow()
   })
 
-  it("a payment made before the lock ended is not re-quoted when seen within the 60 s grace", async () => {
+  it("a payment made before the lock ended is found at the next run and is not re-quoted", async () => {
     const store = new MemoryStore()
     const start = Date.UTC(2026, 11, 3, 12, 0, 0)
     const clock = { now: start }
@@ -265,11 +266,8 @@ describe("money safety", () => {
     observed[A0] = [out("tx1", 100_000, null)]
     clock.now = start + 30_000
     await job.make().run()
-    clock.now = start + 45_000
-    await job.make().run()
-    clock.now = start + 60_000
-    await job.make().run()
 
+    // Past its quote, an address under 3 days old is still read at every run.
     const current = await store.getAddress(A0)
 
     expect(current!.status).toBe("in_progress")
@@ -301,29 +299,6 @@ describe("money safety", () => {
     expect(dust.kind).toBe("late")
     expect(job.logger.error).not.toHaveBeenCalled()
     expect((await store.getAddress(A0))!.paid_satoshis).toBe(100_000)
-  })
-
-  it("with 0 confirmations, an extra output that no service lists does not block a full payment", async () => {
-    const store = new MemoryStore()
-    const clock = { now: Date.now() }
-    const A0 = addressAt(0)
-
-    await seed(store, row({ price_locked_until: clock.now + 600_000, next_check_at: clock.now }))
-
-    const observed = { [A0]: [out("tx1", 100_000, null), out("dust", 1, null)] }
-    const job = checkerFor(store, observed, clock, { confirmations: 0, unknown: ["dust"] })
-
-    for (let i = 0; i < 6; i += 1) {
-      await job.make().run()
-      clock.now += 15_000
-    }
-
-    const settled = await store.getAddress(A0)
-    const dust = (await store.listOutputs([A0])).find((output) => output.txid === "dust")!
-
-    expect(settled!.status).toBe("settled")
-    expect(settled!.paid_satoshis).toBe(100_000)
-    expect(dust.kind).toBe("late")
   })
 
   it("two partial outputs settle together once both are confirmed", async () => {
@@ -385,7 +360,7 @@ describe("money safety", () => {
     expect((await store.getAddress(addressAt(0)))!.status).toBe("canceled")
   })
 
-  it("a 1 satoshi payment does not place the order", async () => {
+  it("a 1 satoshi payment places the order with payment status Awaiting, and is not captured", async () => {
     const { provider, store, container } = buildProvider()
     const A0 = addressAt(0)
 
@@ -410,14 +385,14 @@ describe("money safety", () => {
     })
 
     // PENDING_AUTHORIZATION makes the subscriber run completeCartWorkflow.
-    expect(result.action).not.toBe(PaymentActions.PENDING_AUTHORIZATION)
+    expect(result.action).toBe(PaymentActions.PENDING_AUTHORIZATION)
   })
 
-  it("a JPY shortfall below one yen does not leave the order waiting for a fraction of a yen", async () => {
+  it("a JPY shortfall below one yen is not paid: it gets a remainder address for the satoshis still due", async () => {
     const rates = buildRates(7_500)
     const { provider, store } = buildProvider({}, { rates })
 
-    // 1500 JPY at 7500 JPY/BSV is 20,000,000 sats; 100 sats are missing.
+    // 1500 JPY at 7500 JPY/BSV is 20,000,000 sats; 100 sats (0.0075 JPY) are missing.
     await seed(
       store,
       settledRow({
@@ -427,9 +402,11 @@ describe("money safety", () => {
         bsv_price: 7_500,
         expected_satoshis: 20_000_000,
         paid_satoshis: 19_999_900,
-        paid_fiat: 1499.99,
+        paid_fiat: 1500,
       })
     )
+
+    await expect(provider.capturePayment(sessionInput() as any)).rejects.toThrow(/Cannot capture/)
 
     const result = await provider.updatePayment({
       amount: 1500,
@@ -438,14 +415,16 @@ describe("money safety", () => {
     } as any)
     const rows = await store.listByKey("payses_1")
 
-    expect({ rows: rows.length, remainder: rows[rows.length - 1].fiat_amount, status: result.status }).toEqual({
-      rows: 1,
-      remainder: 1500,
-      status: PaymentSessionStatus.CAPTURED,
+    // The remainder is worked out exactly and rounded up in satoshis.
+    expect({ rows: rows.length, satoshis: rows[1].expected_satoshis, status: result.status }).toEqual({
+      rows: 2,
+      satoshis: 100,
+      status: PaymentSessionStatus.PENDING_AUTHORIZATION,
     })
+    expect(result.data!.underpaid).toBe(true)
   })
 
-  it("a USD shortfall worth less than half a cent still gets a remainder address or counts as paid", async () => {
+  it("a USD shortfall worth less than half a cent gets a remainder address, never counts as paid", async () => {
     const { provider, store } = buildProvider()
 
     // 100 USD quoted at 100,000 USD/BSV = 100,000 sats; 4 sats (0.4 cent) missing.
@@ -461,8 +440,51 @@ describe("money safety", () => {
     } as any)
     const rows = await store.listByKey("payses_1")
 
-    // Either a remainder address exists, or the session is complete.
-    expect(rows.length === 2 || result.status === PaymentSessionStatus.CAPTURED).toBe(true)
+    expect(rows).toHaveLength(2)
+    expect(rows[1].expected_satoshis).toBeGreaterThanOrEqual(1)
+    expect(result.status).toBe(PaymentSessionStatus.PENDING_AUTHORIZATION)
+  })
+
+  it("keeps a sub-cent remainder as a plain decimal, not rounded to 0.00 and free of binary noise", async () => {
+    const { provider, store } = buildProvider()
+
+    // 100 - 99.996 is 0.004000000000005 in binary floating point.
+    await seed(
+      store,
+      settledRow({ idempotency_key: "payses_1", paid_satoshis: 99_996, paid_fiat: 100 })
+    )
+
+    const result = await provider.updatePayment({
+      amount: 100,
+      currency_code: "usd",
+      data: { session_id: "payses_1" },
+    } as any)
+    const rows = await store.listByKey("payses_1")
+
+    expect(rows[1].fiat_amount).toBe(0.004)
+    expect(String(rows[1].fiat_amount)).toBe("0.004")
+    expect(result.data!.expected_fiat).toBe(0.004)
+    expect(rows[1].expected_satoshis).toBe(4)
+  })
+
+  it("a shortfall of 1 satoshi gets a remainder of at least 1 satoshi", async () => {
+    const { provider, store } = buildProvider({}, { rates: buildRates(10_000_000) })
+
+    await seed(
+      store,
+      settledRow({ idempotency_key: "payses_1", paid_satoshis: 99_999, paid_fiat: 100 })
+    )
+
+    await provider.updatePayment({
+      amount: 100,
+      currency_code: "usd",
+      data: { session_id: "payses_1" },
+    } as any)
+
+    const rows = await store.listByKey("payses_1")
+
+    expect(rows).toHaveLength(2)
+    expect(rows[1].expected_satoshis).toBe(1)
   })
 
   it("a run that outlives its lease cannot undo what a newer run settled", async () => {

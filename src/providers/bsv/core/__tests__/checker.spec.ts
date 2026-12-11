@@ -2,8 +2,7 @@ import { MemoryStore } from "../../../../modules/bsv-payment/__tests__/memory-st
 import { OperatorFact } from "../../utils/chain/reader"
 import { ObservedOutput } from "../../utils/chain/types"
 import { scriptForAddress } from "../../utils"
-import { PaymentChecker, IDLE_CHECK_MS } from "../checker"
-import { clearPlaceFailure, recordPlaceFailure } from "../runtime"
+import { PaymentChecker, LOW_FREQUENCY_INTERVAL_MS, ORDER_AGE_THRESHOLD_MS } from "../checker"
 import { settingsFor } from "../settings"
 import { account, addressAt, row as baseRow, seed, settledRow as baseSettled, truthfulOperators } from "./helpers"
 
@@ -165,31 +164,72 @@ describe("PaymentChecker", () => {
     expect((await store.listByKey("payses_1"))[0].status).toBe("settled")
   })
 
-  describe("with 0 confirmations", () => {
-    it("captures a payment as soon as two services list it, before it is in a block", async () => {
-      const { store, checker, reader } = setup({ [A0()]: [output("tx1", 0, 100_000, null)] }, { confirmations: 0 })
+  describe("with 0 confirmations set", () => {
+    it("keeps a full unconfirmed payment in progress, and captures it after 1 confirmation", async () => {
+      const observed: Record<string, ObservedOutput[]> = { [A0()]: [output("tx1", 0, 100_000, null)] }
+      const { store, checker, clock } = setup(observed, { confirmations: 0 })
 
-      await seed(store, row({ price_locked_until: NOW + 300_000 }))
-      await checker().run()
-      const [updated] = await store.listByKey("payses_1")
-
-      expect(reader.confirmTransactions).toHaveBeenCalledWith(["tx1"])
-      expect(updated.status).toBe("settled")
-      expect(updated.paid_satoshis).toBe(100_000)
-      expect(updated.confirmations).toBe(0)
-    })
-
-    it("still waits when only one service lists the payment", async () => {
-      const { store, checker, reader, logger } = setup({ [A0()]: [output("tx1", 0, 100_000, null)] }, { confirmations: 0 })
-
-      reader.confirmTransactions.mockImplementation(async (txids: string[]) =>
-        new Map(txids.map((txid) => [txid, []]))
-      )
       await seed(store, row({ price_locked_until: NOW + 300_000 }))
       await checker().run()
 
       expect((await store.listByKey("payses_1"))[0].status).toBe("in_progress")
-      expect(logger.warn).not.toHaveBeenCalled()
+
+      clock.now += 15_000
+      observed[A0()] = [output("tx1", 0, 100_000, 1000)]
+      await checker().run()
+
+      expect((await store.listByKey("payses_1"))[0]).toEqual(
+        expect.objectContaining({ status: "settled", confirmations: 1 })
+      )
+    })
+  })
+
+  it("writes one line when a payment is first detected, and none on later runs", async () => {
+    const { store, checker, clock, logger } = setup({ [A0()]: [output("tx1", 0, 100_000, null)] })
+
+    await seed(store, row({ price_locked_until: NOW + 300_000 }))
+    await checker().run()
+    clock.now += 15_000
+    await checker().run()
+
+    expect(logger.info.mock.calls).toEqual([
+      ["BSV payment session payses_1: 0.00100000 BSV payment detected, awaiting confirmations."],
+    ])
+  })
+
+  describe("read pace", () => {
+    it("reads a new row at every run inside its quote, and still at every run 5 s after it while it is under 3 days old", async () => {
+      const { store, checker } = setup({ [A0()]: [], [addressAt(1)]: [] })
+
+      await seed(
+        store,
+        row({ price_locked_until: NOW + 1 }),
+        row({ id: addressAt(1), derivation_index: 1, idempotency_key: "payses_2", price_locked_until: NOW - 5000 })
+      )
+      await checker().run()
+
+      expect((await store.getAddress(A0()))!.next_check_at).toBe(NOW)
+      expect((await store.getAddress(addressAt(1)))!.next_check_at).toBe(NOW)
+    })
+
+    it("reads a payment being confirmed after its read window ended, and not a canceled row", async () => {
+      const { store, checker, reader } = setup({})
+
+      await seed(
+        store,
+        row({ status: "in_progress", watch_until: NOW - 1 }),
+        row({
+          id: addressAt(1),
+          derivation_index: 1,
+          idempotency_key: "payses_2",
+          status: "canceled",
+          canceled_at: NOW - 1e6,
+          watch_until: NOW - 1,
+        })
+      )
+      await checker().run()
+
+      expect(reader.readAddresses.mock.calls[0][0].map((item: any) => item.address)).toEqual([A0()])
     })
   })
 
@@ -211,7 +251,7 @@ describe("PaymentChecker", () => {
     })
     const paid = () => ({ [A0()]: [output("tx1", 0, 100_000, 999)] })
 
-    it("asks the reader for the outputs it is about to count, and settles when two operators agree", async () => {
+    it("asks the reader for the outputs it is about to count, and settles on its answer", async () => {
       const { store, checker, reader } = setup(paid())
 
       await seed(store, row({ price_locked_until: NOW + 300_000 }))
@@ -230,51 +270,45 @@ describe("PaymentChecker", () => {
       expect(reader.confirmTransactions).not.toHaveBeenCalled()
     })
 
-    it("leaves the row in progress when only one operator answered, with no waiting line in the log", async () => {
-      const { store, checker, reader, logger, clock } = setup(paid())
+    it("settles on the answer of one service", async () => {
+      const { store, checker, reader } = setup(paid())
 
-      reader.confirmTransactions.mockImplementation(async () => new Map([["tx1", [answer("whatsonchain", "tx1")]]]))
-      await seed(store, row({ id: A0(), price_locked_until: NOW + 300_000 }))
+      reader.confirmTransactions.mockImplementation(async () => new Map([["tx1", [answer("bitails", "tx1")]]]))
+      await seed(store, row({ price_locked_until: NOW + 300_000 }))
       await checker().run()
 
-      let [updated] = await store.listByKey("payses_1")
-
-      expect(updated.status).toBe("in_progress")
-      expect(updated.paid_satoshis).toBe(0)
-      expect(updated.settled_at).toBeNull()
-
-      clock.now += 15_000
-      await checker().run()
-      clock.now += 15_000
-      await checker().run()
-      ;[updated] = await store.listByKey("payses_1")
-      expect(updated.status).toBe("in_progress")
-
-      // An hour later there is still nothing in the log.
-      clock.now += 3_600_000
-      await checker().run()
-
-      expect(logger.warn).not.toHaveBeenCalled()
-      expect(logger.error).not.toHaveBeenCalled()
-      expect(logger.info).not.toHaveBeenCalled()
-
-      // A second operator comes back: the row settles.
-      reader.confirmTransactions.mockImplementation(
-        async () => new Map([["tx1", [answer("whatsonchain", "tx1"), answer("bitails", "tx1")]]])
+      expect((await store.listByKey("payses_1"))[0]).toEqual(
+        expect.objectContaining({ status: "settled", paid_satoshis: 100_000 })
       )
-      clock.now += 15_000
-      await checker().run()
-
-      expect((await store.listByKey("payses_1"))[0].status).toBe("settled")
     })
 
-    it("does not settle when the operators give different heights", async () => {
+    it("holds while the answer has fewer confirmations than required, with no waiting line", async () => {
+      const { store, checker, reader, logger } = setup(paid())
+
+      reader.confirmTransactions.mockImplementation(
+        async () => new Map([["tx1", [answer("whatsonchain", "tx1", { confirmations: 1 })]]])
+      )
+      await seed(store, row({ status: "in_progress", price_locked_until: NOW + 300_000 }))
+      await checker().run()
+
+      expect((await store.listByKey("payses_1"))[0].status).toBe("in_progress")
+      expect(logger.warn).not.toHaveBeenCalled()
+      expect(logger.error).not.toHaveBeenCalled()
+    })
+
+    it("holds when the answer lists the transaction with another amount", async () => {
       const { store, checker, reader } = setup(paid())
 
       reader.confirmTransactions.mockImplementation(
         async () =>
           new Map([
-            ["tx1", [answer("whatsonchain", "tx1", { height: 998, blockHash: "hash998" }), answer("bananablocks", "tx1")]],
+            [
+              "tx1",
+              [
+                answer("whatsonchain", "tx1", { vouts: [{ n: 0, satoshis: 99_000, script: scriptForAddress(A0()) }] }),
+                answer("bananablocks", "tx1"),
+              ],
+            ],
           ])
       )
       await seed(store, row({ price_locked_until: NOW + 300_000 }))
@@ -389,7 +423,7 @@ describe("PaymentChecker", () => {
         })
 
         reader.confirmTransactions.mockImplementation(async (txids: string[]) => {
-          const all = confirmations([stale()], 100_000)
+          const all = confirmations([], 100_000)
 
           return new Map(txids.map((txid) => [txid, all.get(txid) ?? []]))
         })
@@ -416,7 +450,7 @@ describe("PaymentChecker", () => {
       it("alone, it waits and keeps its height, with nothing in the log", async () => {
         const { store, checker, reader, logger } = setup({ [A0()]: [output("txB", 0, 100_000, 998)] })
 
-        reader.confirmTransactions.mockImplementation(async () => confirmations([stale()], undefined))
+        reader.confirmTransactions.mockImplementation(async () => confirmations([], undefined))
         await seed(store, row({ status: "in_progress" }))
         await checker().run()
 
@@ -433,7 +467,7 @@ describe("PaymentChecker", () => {
           [A0()]: [output("txB", 0, 100_000, 998), output("txC", 0, 50_000, 999)],
         })
 
-        reader.confirmTransactions.mockImplementation(async () => confirmations([stale()], 50_000))
+        reader.confirmTransactions.mockImplementation(async () => confirmations([], 50_000))
         await seed(store, row({ status: "in_progress" }))
         await checker().run()
 
@@ -578,7 +612,7 @@ describe("PaymentChecker", () => {
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("older than the address"))
   })
 
-  it("records a payment to a settled address as late and leaves the row alone", async () => {
+  it("records a payment to a settled address as set aside, with no alert and no line", async () => {
     const { store, checker, logger } = setup({
       [A0()]: [output("tx1", 0, 100_000, 900), output("tx2", 0, 7_000, null)],
     })
@@ -600,9 +634,226 @@ describe("PaymentChecker", () => {
 
     expect(outputs.find((item) => item.id === "tx2:0")!.kind).toBe("late")
     expect((await store.listByKey("payses_1"))[0].paid_satoshis).toBe(100_000)
-    expect(logger.error).toHaveBeenCalledWith(
-      "BSV payment session payses_1: Paid late, 0.00007000 BSV (txid tx2). Review any late or partial payment before deciding whether to fulfill or refund."
-    )
+    expect(logger.error).not.toHaveBeenCalled()
+    expect(logger.warn).not.toHaveBeenCalled()
+    expect(await store.hasAlert("late_payment:")).toBe(false)
+  })
+
+  describe("money on a canceled address", () => {
+    const canceled = () =>
+      row({ status: "canceled", canceled_at: NOW - 60_000, expected_satoshis: 1_000_000, fiat_amount: 1000 })
+    const claim = (store: MemoryStore, txid: string, satoshis: number, kind: "counted" | "late", seenAt: number) =>
+      store.claimOutput({
+        id: `${txid}:0`,
+        txid,
+        vout: 0,
+        address: A0(),
+        satoshis,
+        block_height: null,
+        first_seen_at: seenAt,
+        reported_by: "whatsonchain",
+        kind,
+      })
+    const lateLines = (logger: { error: jest.Mock }) =>
+      logger.error.mock.calls.filter(([line]) => /Paid late/.test(String(line)))
+
+    it("raises Paid late once when the late money reaches the amount", async () => {
+      const { store, checker, logger, clock } = setup({ [A0()]: [output("txL", 0, 1_000_000, null)] })
+
+      await seed(store, canceled())
+      await checker().run()
+      clock.now += 15_000
+      await checker().run()
+
+      expect(lateLines(logger)).toEqual([
+        [
+          "BSV payment session payses_1: Paid late, 0.01000000 BSV (txid txL). Review any late or partial payment before deciding whether to fulfill or refund.",
+        ],
+      ])
+    })
+
+    it("raises nothing for late money that stays short", async () => {
+      const { store, checker, logger } = setup({ [A0()]: [output("txL", 0, 400_000, null)] })
+
+      await seed(store, canceled())
+      await checker().run()
+
+      expect(lateLines(logger)).toEqual([])
+      expect(await store.hasAlert("late_payment:")).toBe(false)
+    })
+
+    it("counts the money from before the cancel, and keys the alert on the completing output", async () => {
+      const { store, checker, logger } = setup({
+        [A0()]: [output("txA", 0, 400_000, null), output("txL", 0, 600_000, null)],
+      })
+
+      await seed(store, canceled())
+      await claim(store, "txA", 400_000, "counted", NOW - 120_000)
+      await checker().run()
+
+      expect(lateLines(logger)).toEqual([
+        [
+          "BSV payment session payses_1: Paid late, 0.01000000 BSV (txid txL). Review any late or partial payment before deciding whether to fulfill or refund.",
+        ],
+      ])
+      expect(await store.hasAlert(`late_payment:${A0()}:txL`)).toBe(true)
+    })
+
+    it("keys the alert on the second of two late outputs when that one completes the amount", async () => {
+      const { store, checker, logger, clock } = setup({
+        [A0()]: [output("txA", 0, 400_000, null), output("txL1", 0, 300_000, null)],
+      })
+
+      await seed(store, canceled())
+      await claim(store, "txA", 400_000, "counted", NOW - 120_000)
+      await checker().run()
+
+      expect(lateLines(logger)).toEqual([])
+
+      clock.now += 15_000
+      await claim(store, "txL2", 300_000, "late", clock.now)
+      await store.updateAddress(A0(), { next_check_at: clock.now })
+      await checker().run()
+      clock.now += 15_000
+      await checker().run()
+
+      expect(lateLines(logger)).toHaveLength(1)
+      expect(await store.hasAlert(`late_payment:${A0()}:txL2`)).toBe(true)
+    })
+
+    it("raises nothing for late money when the money counted before the cancel reached the amount", async () => {
+      const { store, checker, logger, clock } = setup({
+        [A0()]: [output("txA", 0, 1_000_000, null), output("txL", 0, 5_000, null)],
+      })
+
+      await seed(store, canceled())
+      await claim(store, "txA", 1_000_000, "counted", NOW - 120_000)
+      await checker().run()
+      clock.now += 15_000
+      await checker().run()
+
+      expect((await store.listOutputs([A0()])).find((output) => output.txid === "txL")!.kind).toBe("late")
+      expect(lateLines(logger)).toEqual([])
+      expect(await store.hasAlert("late_payment:")).toBe(false)
+    })
+  })
+
+  describe("a full payment that does not confirm in time", () => {
+    const LOCK = NOW - 60_000
+    const DEADLINE = LOCK + 1440 * 60_000
+    const failed = (logger: { warn: jest.Mock }) =>
+      logger.warn.mock.calls.filter(([line]) => /failed to confirm on time/.test(String(line)))
+
+    const pending = async (satoshis = 100_000, seenAt = LOCK - 1000) => {
+      const made = setup({ [A0()]: [output("tx1", 0, satoshis, null)] })
+
+      await seed(made.store, row({ status: "in_progress", price_locked_until: LOCK, txid: "tx1" }))
+      await made.store.claimOutput({
+        id: "tx1:0",
+        txid: "tx1",
+        vout: 0,
+        address: A0(),
+        satoshis,
+        block_height: null,
+        first_seen_at: seenAt,
+        reported_by: "whatsonchain",
+        kind: "counted",
+      })
+
+      return made
+    }
+
+    it("is flagged once, after the monitoring period, and stays in progress", async () => {
+      const { store, checker, logger, clock, emitted } = await pending()
+
+      clock.now = DEADLINE
+      await checker().run()
+      expect(failed(logger)).toEqual([])
+
+      clock.now = DEADLINE + 60_000
+      await checker().run()
+      clock.now += 15_000
+      await checker().run()
+
+      expect(failed(logger)).toEqual([
+        [
+          "BSV payment session payses_1 has payments that failed to confirm on time. Verify the payment independently before changing the status or refunding it.",
+        ],
+      ])
+      expect((await store.getAddress(A0()))!.status).toBe("in_progress")
+      expect(await store.hasAlert(`failed_to_confirm:${A0()}:`)).toBe(true)
+      expect(emitted).toEqual([])
+    })
+
+    it("settles when a block comes after all, and the flag goes", async () => {
+      const made = await pending()
+
+      made.clock.now = DEADLINE + 60_000
+      await made.checker().run()
+
+      // The payment confirms.
+      const observed = { [A0()]: [output("tx1", 0, 100_000, 999)] }
+
+      made.reader.readAddresses.mockImplementation(async () =>
+        new Map([[A0(), { outputs: observed[A0()], reportedBy: ["whatsonchain"] }]])
+      )
+      made.reader.confirmTransactions.mockImplementation(truthfulOperators(observed, async () => TIP))
+      made.clock.now += 15_000
+      await made.checker().run()
+
+      expect((await made.store.getAddress(A0()))!.status).toBe("settled")
+      expect(await made.store.hasAlert(`failed_to_confirm:${A0()}:`)).toBe(false)
+    })
+
+    it("raises nothing for a short payment past the deadline", async () => {
+      const { checker, logger, clock } = await pending(40_000)
+
+      clock.now = DEADLINE + 60_000
+      await checker().run()
+
+      expect(failed(logger)).toEqual([])
+    })
+
+    it("raises nothing for a payment first seen after the quote ran out", async () => {
+      const { checker, logger, clock } = await pending(100_000, LOCK + 1000)
+
+      clock.now = DEADLINE + 60_000
+      await checker().run()
+
+      expect(failed(logger)).toEqual([])
+    })
+
+    it("raises nothing when part was paid before the quote ran out and the rest after it", async () => {
+      const made = setup({ [A0()]: [output("tx1", 0, 40_000, null), output("tx2", 0, 60_000, null)] })
+
+      await seed(made.store, row({ status: "in_progress", price_locked_until: LOCK, txid: "tx1" }))
+
+      for (const [txid, satoshis, seenAt] of [
+        ["tx1", 40_000, LOCK - 1000],
+        ["tx2", 60_000, LOCK + 1000],
+      ] as const) {
+        await made.store.claimOutput({
+          id: `${txid}:0`,
+          txid,
+          vout: 0,
+          address: A0(),
+          satoshis,
+          block_height: null,
+          first_seen_at: seenAt,
+          reported_by: "whatsonchain",
+          kind: "counted",
+        })
+      }
+
+      made.clock.now = DEADLINE + 60_000
+      await made.checker().run()
+      made.clock.now += 15_000
+      await made.checker().run()
+
+      expect((await made.store.getAddress(A0()))!.status).toBe("in_progress")
+      expect(failed(made.logger)).toEqual([])
+      expect(await made.store.hasAlert(`failed_to_confirm:${A0()}:`)).toBe(false)
+    })
   })
 
   it("records a payment to a canceled address as late", async () => {
@@ -637,8 +888,9 @@ describe("PaymentChecker", () => {
     expect(logger.error).not.toHaveBeenCalled()
   })
 
-  it("reads active rows at every run and idle rows every 10 minutes", async () => {
-    const { store, checker } = setup({ [A0()]: [], [addressAt(1)]: [] })
+  it("reads an idle row at every run for 3 days, then once an hour, and at every run in its last hour", async () => {
+    const { store, checker } = setup({ [A0()]: [], [addressAt(1)]: [], [addressAt(2)]: [], [addressAt(3)]: [] })
+    const old = NOW - ORDER_AGE_THRESHOLD_MS - 1000
 
     await seed(
       store,
@@ -648,12 +900,74 @@ describe("PaymentChecker", () => {
         derivation_index: 1,
         idempotency_key: "payses_2",
         price_locked_until: NOW - 120_000,
+      }),
+      row({
+        id: addressAt(2),
+        derivation_index: 2,
+        idempotency_key: "payses_3",
+        issued_at: old,
+        price_locked_until: old + 600_000,
+        watch_until: NOW + 3 * 86_400_000,
+      }),
+      row({
+        id: addressAt(3),
+        derivation_index: 3,
+        idempotency_key: "payses_4",
+        issued_at: old,
+        price_locked_until: old + 600_000,
+        watch_until: NOW + 30 * 60_000,
       })
     )
     await checker().run()
 
+    expect(ORDER_AGE_THRESHOLD_MS).toBe(72 * 60 * 60 * 1000)
+    expect(LOW_FREQUENCY_INTERVAL_MS).toBe(60 * 60 * 1000)
     expect((await store.getAddress(A0()))!.next_check_at).toBe(NOW)
-    expect((await store.getAddress(addressAt(1)))!.next_check_at).toBe(NOW + IDLE_CHECK_MS)
+    expect((await store.getAddress(addressAt(1)))!.next_check_at).toBe(NOW)
+    expect((await store.getAddress(addressAt(2)))!.next_check_at).toBe(NOW + LOW_FREQUENCY_INTERVAL_MS)
+    expect((await store.getAddress(addressAt(3)))!.next_check_at).toBe(NOW)
+  })
+
+  it("reads a settled or canceled row once an hour, also under 3 days old and in its last hour", async () => {
+    const { store, checker } = setup({ [A0()]: [], [addressAt(1)]: [], [addressAt(2)]: [] })
+
+    await seed(
+      store,
+      row({
+        status: "settled",
+        settled_at: NOW - 60_000,
+        paid_satoshis: 100_000,
+        paid_fiat: 100,
+        price_locked_until: NOW - 120_000,
+        txid: "txS",
+      }),
+      row({
+        id: addressAt(1),
+        derivation_index: 1,
+        idempotency_key: "payses_2",
+        status: "canceled",
+        canceled_at: NOW - 60_000,
+        price_locked_until: NOW - 120_000,
+      }),
+      row({
+        id: addressAt(2),
+        derivation_index: 2,
+        idempotency_key: "payses_3",
+        status: "canceled",
+        canceled_at: NOW - 60_000,
+        price_locked_until: NOW - 120_000,
+        watch_until: NOW + 30 * 60_000,
+      })
+    )
+    await checker().run()
+
+    expect((await store.getAddress(A0()))!.next_check_at).toBe(NOW + LOW_FREQUENCY_INTERVAL_MS)
+    expect((await store.getAddress(addressAt(1)))!.next_check_at).toBe(NOW + LOW_FREQUENCY_INTERVAL_MS)
+    expect((await store.getAddress(addressAt(2)))!.next_check_at).toBe(NOW + LOW_FREQUENCY_INTERVAL_MS)
+    // The settled row keeps what it settled with.
+    expect(await store.getAddress(A0())).toEqual(
+      expect.objectContaining({ status: "settled", settled_at: NOW - 60_000, paid_satoshis: 100_000, txid: "txS" })
+    )
   })
 
   it("leaves an address that no service could read due at the next run", async () => {
@@ -664,6 +978,29 @@ describe("PaymentChecker", () => {
 
     expect(summary.read).toBe(0)
     expect((await store.getAddress(A0()))!.next_check_at).toBe(NOW)
+  })
+
+  it("reads and settles the rows of an earlier key it is given, and announces them under its own name", async () => {
+    const { store, reader, logger } = setup({ [A0()]: [output("tx1", 0, 100_000, 999)] })
+    const announced: [string, string][] = []
+
+    await seed(store, row({ xpub_id: "earlier-key", status: "in_progress" }))
+    await new PaymentChecker({
+      provider: "bsv_shop",
+      xpubId: account.id,
+      retiredXpubIds: ["earlier-key"],
+      store,
+      reader: reader as any,
+      settings: settingsFor({ xpub: "x" }),
+      logger,
+      emit: async (provider, address) => {
+        announced.push([provider, address])
+      },
+      now: () => NOW,
+    }).run()
+
+    expect((await store.getAddress(A0()))!.status).toBe("settled")
+    expect(announced).toEqual([["bsv_shop", A0()]])
   })
 
   it("reads only the due rows of its own account, in batches by the reader", async () => {
@@ -680,7 +1017,7 @@ describe("PaymentChecker", () => {
     expect(reader.readAddresses.mock.calls[0][0].map((item: any) => item.address)).toEqual([A0()])
   })
 
-  it("announces again at every run for two hours, then hourly, then gives up with one line", async () => {
+  it("announces again at every run for two hours, then hourly, then stops after 3 days with no alert", async () => {
     const { store, checker, emitted, clock, logger } = setup({})
 
     await seed(
@@ -716,41 +1053,8 @@ describe("PaymentChecker", () => {
     await checker().run()
 
     expect(emitted).toHaveLength(4)
-    expect(
-      logger.error.mock.calls.filter((call) => /would not complete its cart/.test(String(call[0])))
-    ).toEqual([
-      [
-        "BSV: payment session payses_1 is paid in the wallet, but Medusa would not complete its cart. It needs attention: the buyer paid.",
-      ],
-    ])
-  })
-
-  it("gives the reason Medusa gave, when this process saw one, in the line that says the order was not placed", async () => {
-    const { store, checker, clock, logger } = setup({})
-    const address = addressAt(8)
-
-    await seed(
-      store,
-      row({
-        id: address,
-        derivation_index: 8,
-        idempotency_key: "payses_8",
-        status: "in_progress",
-        observed_seq: 1,
-        applied_seq: 0,
-        observed_at: NOW - 4 * 86_400_000,
-        last_emitted_at: null,
-        next_check_at: NOW + 1e12,
-      })
-    )
-    recordPlaceFailure(address, new Error("Cart is locked"))
-    clock.now = NOW
-    await checker().run()
-    clearPlaceFailure(address)
-
-    expect(logger.error).toHaveBeenCalledWith(
-      "BSV: payment session payses_8 is paid in the wallet, but Medusa would not complete its cart (Cart is locked). It needs attention: the buyer paid."
-    )
+    expect(logger.error).not.toHaveBeenCalled()
+    expect(await store.hasAlert("order_not_placed:")).toBe(false)
   })
 
   it("stops announcing an address once Medusa has applied it", async () => {
