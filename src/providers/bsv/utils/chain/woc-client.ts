@@ -247,6 +247,15 @@ export class WocClient implements ChainService {
 
       heights.set(item.address, found)
 
+      // An address the service left out, or a half it answered with an error,
+      // says nothing about the payments: the next service is asked too.
+      if (
+        readHalf(entry?.confirmed, true) === "unclear" ||
+        readHalf(entry?.unconfirmed, false) === "unclear"
+      ) {
+        partial.add(item.address)
+      }
+
       for (const tx of entry?.confirmed?.result ?? []) {
         if (tx.tx_hash && Number.isInteger(tx.height)) {
           found.set(tx.tx_hash, tx.height as number)

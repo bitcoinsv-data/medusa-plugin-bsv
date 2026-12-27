@@ -18,9 +18,9 @@ export interface AddressObservation {
   address: string
   outputs: ObservedOutput[]
   /**
-   * Set when the service said it cannot vouch for the unconfirmed half of the
-   * answer. Such an answer proves nothing about the mempool, so the next
-   * service is asked too.
+   * Set when the service said it cannot vouch for a half of the answer, or
+   * did not answer for it. Such an answer does not prove that nothing was
+   * paid, so the next service is asked too.
    */
   partial?: boolean
 }

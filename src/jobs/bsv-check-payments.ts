@@ -290,7 +290,7 @@ async function assign(
   return result
 }
 
-/** The provider (`bsv_<id>`) of a payment session, deleted or not. */
+/** The provider (`bsv_<id>`) of a payment session, deleted or not. Throws when it cannot be read. */
 async function sessionProvider(
   container: MedusaContainer,
   sessionId: string | null
@@ -299,16 +299,12 @@ async function sessionProvider(
     return undefined
   }
 
-  try {
-    const payment = container.resolve(Modules.PAYMENT) as PaymentModule
-    const [session] =
-      (await payment.listPaymentSessions?.({ id: sessionId }, { withDeleted: true })) ?? []
-    const providerId = session?.provider_id
+  const payment = container.resolve(Modules.PAYMENT) as PaymentModule
+  const [session] =
+    (await payment.listPaymentSessions?.({ id: sessionId }, { withDeleted: true })) ?? []
+  const providerId = session?.provider_id
 
-    return providerId?.startsWith("pp_bsv_") ? providerId.slice("pp_".length) : undefined
-  } catch {
-    return undefined
-  }
+  return providerId?.startsWith("pp_bsv_") ? providerId.slice("pp_".length) : undefined
 }
 
 export const config = {

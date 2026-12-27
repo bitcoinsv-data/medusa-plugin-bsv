@@ -1,10 +1,12 @@
 import { SubscriberArgs, SubscriberConfig } from "@medusajs/framework"
 import {
+  IOrderModuleService,
   IPaymentModuleService,
   ProviderWebhookPayload,
 } from "@medusajs/framework/types"
 import {
   ContainerRegistrationKeys,
+  MedusaError,
   Modules,
   PaymentActions,
 } from "@medusajs/framework/utils"
@@ -13,7 +15,7 @@ import {
   processPaymentWorkflowId,
 } from "@medusajs/medusa/core-flows"
 
-import { raiseAlert } from "../providers/bsv/core/alerts"
+import { orderLinks, raiseAlert } from "../providers/bsv/core/alerts"
 import { bindContainer, sharedStore } from "../providers/bsv/core/runtime"
 
 /** Emitted by the plugin's check job instead of Medusa's webhook event. */
@@ -42,6 +44,14 @@ export default async function bsvPaymentObservedHandler({
   const processed = await paymentModule.getWebhookActionAndData(event.data)
   const sessionId = processed.data?.session_id
 
+  const telling = async () => {
+    if (address && sessionId) {
+      await tellIfCanceled(container, event.data?.provider, address, sessionId)
+    }
+  }
+
+  await telling()
+
   try {
     await placeOrder(container, processed, sessionId)
   } catch (error) {
@@ -53,6 +63,9 @@ export default async function bsvPaymentObservedHandler({
     throw error
   }
 
+  // Again, for an order canceled while Medusa recorded the payment.
+  await telling()
+
   if (address && observed !== undefined && sessionId) {
     const row = await store!.getAddress(address)
 
@@ -60,6 +73,64 @@ export default async function bsvPaymentObservedHandler({
       await store!.updateAddress(address, { applied_seq: observed })
     }
   }
+}
+
+/**
+ * Raises the `canceled_order_paid` alert when a payment confirmed for an
+ * order that was canceled, once per payment. Medusa tells no payment provider
+ * about an order canceled before its payment was captured, and it records the
+ * payment on the canceled order.
+ */
+async function tellIfCanceled(
+  container: SubscriberArgs["container"],
+  provider: string | undefined,
+  address: string,
+  sessionId: string
+): Promise<void> {
+  const store = sharedStore()
+  const row = await store.getAddress(address)
+
+  if (row?.status !== "settled") {
+    return
+  }
+
+  const orderId = (await orderLinks(container as never, [sessionId])).get(sessionId)?.order_id
+
+  if (!orderId) {
+    return
+  }
+
+  const query = container.resolve(ContainerRegistrationKeys.QUERY)
+  const { data: orders } = await query.graph({
+    entity: "order",
+    fields: ["id", "status", "canceled_at"],
+    filters: { id: orderId },
+  })
+
+  if (orders[0]?.status !== "canceled" && !orders[0]?.canceled_at) {
+    return
+  }
+
+  // The last payment that counted names the alert, so the rest of a short payment raises it again.
+  const counted = (await store.listOutputs([address])).filter((output) => output.kind === "counted")
+  const txid = counted[counted.length - 1]?.txid ?? row.txid
+
+  await raiseAlert(
+    {
+      provider: provider ?? "bsv_bsv",
+      store,
+      logger: container.resolve(ContainerRegistrationKeys.LOGGER),
+      app: () => container as never,
+    },
+    {
+      kind: "canceled_order_paid",
+      address,
+      satoshis: row.paid_satoshis,
+      txid,
+      session_id: sessionId,
+      message: `BSV payment session ${sessionId}: a payment for a canceled order was received (txid ${txid}). The money is in your wallet. Refund the customer from your wallet, or fulfill the order another way.`,
+    }
+  )
 }
 
 /** Raises the `order_not_placed` alert, once per payment. Never throws. */
@@ -78,7 +149,10 @@ async function orderNotPlaced(
     }
 
     const session = row.session_id ?? row.idempotency_key ?? ""
-    const reason = error instanceof Error ? error.message : String(error)
+    // A workflow hands its errors over as plain objects. The message of a
+    // database error is the whole statement, which is not for Medusa Admin.
+    const reason =
+      error instanceof Error || MedusaError.isMedusaError(error) ? (error as Error).message : ""
 
     await raiseAlert(
       {
@@ -111,25 +185,34 @@ async function placeOrder(
 
   if (sessionId) {
     switch (processed.action) {
-      case PaymentActions.SUCCESSFUL:
-        // A payment Medusa already captured needs nothing more: running the
+      case PaymentActions.SUCCESSFUL: {
+        // A payment Medusa already recorded needs nothing more: running the
         // workflow again would only send `payment.captured` a second time and
         // hold the cart lock.
-        if (await alreadyCaptured(container, sessionId)) {
-          // The cart may still have no order when Medusa refused it the first time.
-          const openCart = await findOpenCart(container, sessionId)
+        if (!(await alreadyRecorded(container, sessionId))) {
+          await workflowEngine.run(processPaymentWorkflowId, { input: processed })
 
-          if (openCart) {
-            await workflowEngine.run(completeCartWorkflowId, {
-              input: { id: openCart },
-            })
+          // The workflow only logs an error of the database while it
+          // authorizes the session, and ends as if all went well.
+          if (!(await alreadyRecorded(container, sessionId))) {
+            throw new MedusaError(
+              MedusaError.Types.PAYMENT_AUTHORIZATION_ERROR,
+              "Payment authorization failed"
+            )
           }
-
-          break
         }
 
-        await workflowEngine.run(processPaymentWorkflowId, { input: processed })
+        // The cart may still have no order when Medusa refused it the first time.
+        const openCart = await findOpenCart(container, sessionId)
+
+        if (openCart) {
+          await workflowEngine.run(completeCartWorkflowId, {
+            input: { id: openCart },
+          })
+        }
+
         break
+      }
       case PaymentActions.AUTHORIZED:
         await workflowEngine.run(processPaymentWorkflowId, { input: processed })
         break
@@ -149,19 +232,52 @@ async function placeOrder(
   }
 }
 
-/** Whether Medusa's payment for the session exists and was captured. */
-async function alreadyCaptured(
+/**
+ * Whether Medusa's payment for the session was captured and, when there is an
+ * order, the capture is among the order's transactions. Medusa writes them
+ * one after the other, so the second can be missing.
+ */
+async function alreadyRecorded(
   container: SubscriberArgs["container"],
   sessionId: string
 ): Promise<boolean> {
   const query = container.resolve(ContainerRegistrationKeys.QUERY)
   const { data: payments } = await query.graph({
     entity: "payment",
-    fields: ["id", "captured_at"],
+    fields: ["id", "captured_at", "canceled_at", "payment_collection_id", "captures.id"],
     filters: { payment_session_id: sessionId },
   })
+  const payment = payments[0]
 
-  return Boolean(payments[0]?.captured_at)
+  if (!payment?.captured_at) {
+    return false
+  }
+
+  // Medusa captures nothing on a canceled payment.
+  if (payment.canceled_at) {
+    return true
+  }
+
+  const { data: links } = await query.graph({
+    entity: "order_payment_collection",
+    fields: ["order_id"],
+    filters: { payment_collection_id: payment.payment_collection_id },
+  })
+  const orderId = links[0]?.order_id
+
+  if (!orderId) {
+    return true
+  }
+
+  const captures = (payment.captures ?? []).flatMap((capture) => (capture ? [capture.id] : []))
+  const orderModule = container.resolve<IOrderModuleService>(Modules.ORDER)
+  const transactions = await orderModule.listOrderTransactions({
+    order_id: orderId,
+    reference: "capture",
+    reference_id: captures,
+  })
+
+  return captures.every((id) => transactions.some((item) => item.reference_id === id))
 }
 
 /** The session's cart, or nothing if it already has an order. */

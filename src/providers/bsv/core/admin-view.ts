@@ -7,7 +7,15 @@ import {
   BsvPaymentStatus,
 } from "../types"
 import { minimumAcceptedSatoshis } from "../utils/amounts"
-import { dueFiat, isOver, isShort, outputConfirmations, tipWindowId } from "./ledger"
+import {
+  activeRow,
+  dueFiat,
+  isOverInSession,
+  isShort,
+  outputConfirmations,
+  paidRow,
+  tipWindowId,
+} from "./ledger"
 import { bsvProviders, Settings, settingsFor } from "./settings"
 
 const BSV_PROVIDER_PREFIX = "pp_bsv_"
@@ -62,7 +70,8 @@ export const BADGE = {
  * order. The totals and flags come from the data the provider keeps on each
  * session; the lists of outputs are read from the plugin's tables, because
  * they are not part of the session data a storefront sees. A session the
- * customer never paid into is left out.
+ * customer never paid into is left out; one whose payment the network dropped
+ * is shown.
  */
 export async function adminOrderView(
   store: BsvStore,
@@ -92,13 +101,15 @@ export async function adminOrderView(
       payments.push(await viewOf(store, row, outputs, settings))
     }
 
-    const touched = payments.some(
-      (payment) =>
-        payment.payment_status !== BsvPaymentStatus.NEW ||
-        payment.outputs.length > 0 ||
-        payment.late.length > 0 ||
-        payment.extra.length > 0
-    )
+    const touched =
+      outputs.some((output) => output.kind === "rejected") ||
+      payments.some(
+        (payment) =>
+          payment.payment_status !== BsvPaymentStatus.NEW ||
+          payment.outputs.length > 0 ||
+          payment.late.length > 0 ||
+          payment.extra.length > 0
+      )
 
     if (!touched) {
       continue
@@ -211,27 +222,11 @@ export function statusOf(row: AddressRow, payment: BsvAdminPayment): string {
  * short and the session is not paid), and not while a payment is confirming.
  */
 export function sessionUnderpaid(rows: AddressRow[], settings: Settings): boolean {
-  const active = rows[rows.length - 1]
-
-  if (!active || active.status === "in_progress") {
+  if (!rows.length || activeRow(rows, settings).status === "in_progress") {
     return false
   }
 
-  return !sessionPaid(rows, settings) && rows.some((row) => isShort(row, settings))
-}
-
-/**
- * The session is paid once its last address settled with the satoshis it was
- * quoted for, less `paymentTolerance`, as the provider judges it.
- */
-function sessionPaid(rows: AddressRow[], settings: Settings): boolean {
-  const active = rows[rows.length - 1]
-
-  return (
-    active.status === "settled" &&
-    active.paid_satoshis >=
-      minimumAcceptedSatoshis(active.expected_satoshis, settings.underpaymentTolerance)
-  )
+  return !paidRow(rows, settings) && rows.some((row) => isShort(row, settings))
 }
 
 /**
@@ -251,7 +246,7 @@ export function badgesOf(
     badges.push(BADGE.underpaid)
   }
 
-  if (isOver(row, settings)) {
+  if (isOverInSession(row, session, settings)) {
     badges.push(BADGE.overpaid)
   }
 

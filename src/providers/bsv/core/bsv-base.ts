@@ -49,11 +49,21 @@ import {
   ParsedXpub,
   parseXpub,
   satoshisToBsvString,
+  scriptForAddress,
 } from "../utils"
 import { ChainReader, HistoryAnswer } from "../utils/chain/reader"
 import { PriceUnavailableError, RateClient } from "../utils/rates"
 import { idleCheckAt } from "./checker"
-import { dueFiat, isOver, isShort, roundFiat, tipWindowId } from "./ledger"
+import {
+  activeRow,
+  dueFiat,
+  isOverInSession,
+  isShort,
+  kindFor,
+  roundFiat,
+  tipWindowId,
+  totalFiat,
+} from "./ledger"
 import { raiseAlert } from "./alerts"
 import { appContainer, bindContainer, sharedStore } from "./runtime"
 import {
@@ -257,7 +267,8 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
    * Brings the active address' quote up to date:
    *
    * - nothing seen yet: re-quote the outstanding fiat at the current rate once
-   *   the price lock has expired or the order total changed. The address stays.
+   *   the price lock has expired and the data services answer that nothing was
+   *   paid, or when the order total changed. The address stays.
    * - payment in progress: leave it alone, the customer sent what was quoted.
    * - settled short: hand out a new address for the remainder at the current
    *   rate. The settled row stays as the record of the partial payment.
@@ -270,8 +281,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
   }: UpdatePaymentInput): Promise<UpdatePaymentOutput> {
     const key = this.requireKey_({ data, context })
     const loaded = await this.sessionData_(key)
-    const rows = loaded.rows
-    const active = rows[rows.length - 1]
+    const { rows, active } = loaded
     const fiatAmount = roundFiat(new BigNumber(amount).numeric, currency_code)
     const totalChanged =
       fiatAmount !== loaded.data.fiat_amount ||
@@ -285,8 +295,13 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     if (active.status === "new" && !active.canceled_at) {
       const quoteExpired = active.price_locked_until <= Date.now()
 
-      if ((totalChanged || quoteExpired) && outstanding > 0) {
+      if (
+        outstanding > 0 &&
+        (totalChanged || (quoteExpired && (await this.nothingPaid_(active))))
+      ) {
         await this.quotePayment_(active, outstanding, currency_code)
+      } else if (quoteExpired) {
+        await this.keepWatching_(active)
       }
     } else if (
       active.status === "settled" &&
@@ -312,7 +327,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     // Asking to authorize is a request to look again: check the active address now.
     if (key) {
       const rows = await this.store.listByKey(key)
-      const active = rows[rows.length - 1]
+      const active = rows.length ? activeRow(rows, this.settings_) : undefined
 
       if (active && active.status !== "settled") {
         await this.store.updateAddress(active.id, { next_check_at: Date.now() })
@@ -341,7 +356,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
    */
   async capturePayment(input: CapturePaymentInput): Promise<CapturePaymentOutput> {
     const key = this.requireKey_(input)
-    const { data, rows } = await this.sessionData_(key)
+    const { data, active } = await this.sessionData_(key)
 
     if (!this.isPaid_(data)) {
       throw new MedusaError(
@@ -350,7 +365,6 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       )
     }
 
-    const active = rows[rows.length - 1]
     const capturedAt = active.captured_at ?? Date.now()
 
     if (!active.captured_at) {
@@ -377,7 +391,10 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
    * and can be reconciled manually. An address that already settled, or has
    * a payment counted on it, is never canceled: Medusa also calls this when
    * it fails to place the order of a paid session, and removing a session
-   * does not return the money. Such an address keeps being watched.
+   * does not return the money. Such an address keeps being watched. A full
+   * payment that settled is refused: Medusa would mark it as canceled, delete
+   * the session and ask the customer to pay again. This way it keeps both, and
+   * the order is placed at the next try.
    */
   async cancelPayment(input: CancelPaymentInput): Promise<CancelPaymentOutput> {
     return await this.cancel_(input, false)
@@ -398,6 +415,13 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
 
     if (!key || !rows.length) {
       return { data: input.data }
+    }
+
+    if (!deleted && rows.some((row) => row.status === "settled" && !isShort(row, this.settings_))) {
+      throw new MedusaError(
+        MedusaError.Types.NOT_ALLOWED,
+        `Payment session with id: ${key} can't be canceled because it has a captured payment`
+      )
     }
 
     const now = Date.now()
@@ -454,16 +478,30 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
 
       const watchUntil = Math.max(row.watch_until, now + this.settings_.watchDays * DAY_MS)
 
-      await this.store.updateAddress(row.id, {
-        canceled_at: now,
-        status: "canceled",
-        // Read once an hour for the rest of the watch window.
-        next_check_at: idleCheckAt(
-          { issued_at: row.issued_at, watch_until: watchUntil, status: "canceled", canceled_at: now },
-          now
-        ),
-        watch_until: watchUntil,
-      })
+      const canceled = await this.store.updateAddress(
+        row.id,
+        {
+          canceled_at: now,
+          status: "canceled",
+          // Read once an hour for the rest of the watch window.
+          next_check_at: idleCheckAt(
+            { issued_at: row.issued_at, watch_until: watchUntil, status: "canceled", canceled_at: now },
+            now
+          ),
+          watch_until: watchUntil,
+        },
+        { status: "new" }
+      )
+
+      if (!canceled) {
+        // The check job recorded a payment meanwhile: look again.
+        return await this.cancel_(input, deleted)
+      }
+    }
+
+    // Medusa does not read the answer when it deletes a session.
+    if (deleted) {
+      return { data: input.data }
     }
 
     const { data } = await this.sessionData_(key)
@@ -511,7 +549,19 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     // what was seen is written to the session here. Without it, the
     // authorization that follows would read a session that has no record of
     // this payment.
-    await this.persistSessionData_(sessionId, updated)
+    const written = await this.persistSessionData_(sessionId, updated)
+    const { observed_seq: latest } = (await this.store.getAddress(row.id)) ?? row
+
+    if (!written || latest !== row.observed_seq) {
+      // Not written, or written over what another run saw meanwhile. The order
+      // is still placed now. The address counts as changed again, so that the
+      // job announces it once more and the session is written then.
+      await this.store.updateAddress(
+        row.id,
+        { observed_seq: latest + 1 },
+        { observedSeq: latest }
+      )
+    }
 
     const webhookData = {
       session_id: sessionId,
@@ -546,16 +596,24 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       return undefined
     }
 
-    const sessions = await this.findSessionsByAddress_(row.id)
-    const issuing = sessions.find((session) => session.id === row.idempotency_key)
+    // The session may show an address it was handed later, for the rest of a short payment.
+    const others = (await this.store.listByKey(row.idempotency_key))
+      .map((item) => item.id)
+      .filter((address) => address !== row.id)
+      .reverse()
 
-    if (!issuing) {
-      return undefined
+    for (const address of [row.id, ...others]) {
+      const sessions = await this.findSessionsByAddress_(address)
+      const issuing = sessions.find((session) => session.id === row.idempotency_key)
+
+      if (issuing) {
+        await this.store.updateAddress(row.id, { session_id: issuing.id })
+
+        return issuing.id
+      }
     }
 
-    await this.store.updateAddress(row.id, { session_id: issuing.id })
-
-    return issuing.id
+    return undefined
   }
 
   /**
@@ -593,23 +651,29 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     return sessions.filter((session) => session.data?.address === address)
   }
 
+  /** False when the session is there and could not be written. */
   protected async persistSessionData_(
     sessionId: string,
     data: BsvPaymentData
-  ): Promise<void> {
+  ): Promise<boolean> {
     const paymentSessionService = (this.container as Record<string, any>)
       .paymentSessionService
 
     try {
       await paymentSessionService.update({ id: sessionId, data })
+
+      return true
     } catch (error) {
       this.logger_.warn(
         `Could not record the BSV payment on payment session ${sessionId}: ${(error as Error).message}`
       )
+
+      // A session that was deleted has nothing to write to.
+      return (error as { type?: string }).type === MedusaError.Types.NOT_FOUND
     }
   }
 
-  /** Raises a merchant alert: the log line and the event. Never throws. */
+  /** Raises a merchant alert: the log line, the event and the notification. */
   protected alert_(alert: Parameters<typeof raiseAlert>[1]): Promise<boolean> {
     return raiseAlert(
       {
@@ -776,6 +840,50 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     return { own, read, answers }
   }
 
+  /**
+   * Whether a data service, asked now, answers that nothing was paid to the
+   * address, so that a new price takes nothing from a customer who paid at
+   * the old one. The check job may not have read the last seconds yet. A
+   * payment that is found, or no complete answer, keeps the old price: it
+   * still counts, and the next request asks again.
+   */
+  protected async nothingPaid_(row: AddressRow): Promise<boolean> {
+    // No job calls beginRun on this reader, so every check starts with the
+    // services that are not cooling down.
+    this.reader.beginRun()
+
+    const seen = (
+      await this.reader.readAddresses([{ address: row.id, script: scriptForAddress(row.id) }])
+    ).get(row.id)
+    const recorded = await this.store.listOutputs([row.id])
+    const kinds = new Map(recorded.map((output) => [output.id, output.kind]))
+    const paid =
+      recorded.some((output) => output.kind === "counted") ||
+      seen?.outputs.some(
+        (output) =>
+          (kinds.get(`${output.txid}:${output.vout}`) ?? kindFor(row, output.height)) !==
+          "before_issue"
+      )
+
+    return !paid && Boolean(seen?.complete)
+  }
+
+  /**
+   * The old price stays on the customer's screen: what was or will be paid at
+   * it must be found, also when the address was no longer read. It comes
+   * first at the next run and is watched as long as after a new price.
+   */
+  private async keepWatching_(row: AddressRow): Promise<void> {
+    await this.store.updateAddress(
+      row.id,
+      {
+        next_check_at: 0,
+        watch_until: Math.max(row.watch_until, Date.now() + this.settings_.watchDays * DAY_MS),
+      },
+      { status: "new" }
+    )
+  }
+
   /** Re-quotes an address at the current rate; the address stays. */
   protected async quotePayment_(
     row: AddressRow,
@@ -800,7 +908,8 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
         next_check_at: now,
         watch_until: Math.max(row.watch_until, lockedUntil + this.settings_.watchDays * DAY_MS),
       },
-      { quoteVersion: row.quote_version, notSettled: true }
+      // Not when a payment was recorded meanwhile.
+      { quoteVersion: row.quote_version, status: "new" }
     )
   }
 
@@ -835,6 +944,8 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
   ): Promise<{
     data: BsvPaymentData
     rows: AddressRow[]
+    /** The address the session data describes. */
+    active: AddressRow
     outputs: OutputRow[]
     /** Satoshis counted on the active address. */
     counted: number
@@ -853,13 +964,9 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     const payments = rows.map((row) =>
       this.toPayment_(row)
     )
-    const active = rows[rows.length - 1]
-    const activePayment = payments[payments.length - 1]
-    const settledRows = rows.filter((row) => row.status === "settled")
-    const fiatAmount = roundFiat(
-      rows.slice(0, -1).reduce((sum, row) => sum + row.paid_fiat, 0) + active.fiat_amount,
-      active.currency_code
-    )
+    const active = activeRow(rows, this.settings_)
+    const activePayment = payments[rows.indexOf(active)]
+    const fiatAmount = totalFiat(rows.slice(0, rows.indexOf(active)), active)
     const bsv = satoshisToBsvString(active.expected_satoshis)
     const data: BsvPaymentData = {
       session_id: active.idempotency_key ?? undefined,
@@ -883,7 +990,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
       txid: active.txid,
 
       underpaid: false,
-      overpaid: settledRows.some((row) => isOver(row, this.settings_)),
+      overpaid: rows.some((row) => isOverInSession(row, rows, this.settings_)),
       invalid: false,
       credits: this.credits_(rows),
 
@@ -892,8 +999,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
     }
 
     // A shortfall the customer has since topped up no longer counts.
-    data.underpaid =
-      !this.isPaid_(data) && settledRows.some((row) => isShort(row, this.settings_))
+    data.underpaid = !this.isPaid_(data) && rows.some((row) => isShort(row, this.settings_))
 
     const counted = outputs
       .filter((output) => output.address === active.id && output.kind === "counted")
@@ -901,7 +1007,7 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
 
     data.seen_satoshis = counted
 
-    return { data, rows, outputs, counted }
+    return { data, rows, active, outputs, counted }
   }
 
   /**
@@ -933,18 +1039,17 @@ abstract class BsvBase extends AbstractPaymentProvider<BsvOptions> {
   }
 
   /**
-   * The order is paid once the last address settled with the satoshis it was
+   * The order is paid once one address settled with the satoshis it was
    * quoted for, less `paymentTolerance`: each address is quoted for whatever
    * the earlier ones left outstanding. Paid is judged in satoshis only, on
    * the exact amount due.
    */
   protected isPaid_(data: BsvPaymentData): boolean {
-    const active = data.payments[data.payments.length - 1]
-
-    return (
-      active.payment_status === BsvPaymentStatus.SETTLED &&
-      active.paid_satoshis >=
-        minimumAcceptedSatoshis(active.expected_satoshis, this.underpaymentTolerance)
+    return data.payments.some(
+      (payment) =>
+        payment.payment_status === BsvPaymentStatus.SETTLED &&
+        payment.paid_satoshis >=
+          minimumAcceptedSatoshis(payment.expected_satoshis, this.underpaymentTolerance)
     )
   }
 

@@ -34,6 +34,25 @@ export function roundFiat(amount: number, currencyCode = "usd"): number {
   return Number(amount.toFixed(fiatDecimals(currencyCode)))
 }
 
+/** What the satoshis of an address are worth at the rate it was quoted at, not rounded. */
+function paidValues(rows: AddressRow[]) {
+  return rows
+    .filter((row) => row.expected_satoshis > 0)
+    .map((row) => MathBN.div(MathBN.mult(row.fiat_amount, row.paid_satoshis), row.expected_satoshis))
+}
+
+/**
+ * The order total: what the active address was quoted for, and what the
+ * earlier ones received. Only the sum is rounded to the currency, so many
+ * part payments do not move it by a cent.
+ */
+export function totalFiat(earlier: AddressRow[], active: AddressRow): number {
+  return roundFiat(
+    MathBN.add(active.fiat_amount, ...paidValues(earlier)).toNumber(),
+    active.currency_code
+  )
+}
+
 /**
  * What is still due on an order total: the total less what the addresses
  * received, each valued at the rate it was quoted at. It is worked out in
@@ -41,11 +60,7 @@ export function roundFiat(amount: number, currencyCode = "usd"): number {
  * smallest unit is still due, and is kept as a plain decimal such as 0.004.
  */
 export function dueFiat(total: number, rows: AddressRow[]): number {
-  const paid = rows
-    .filter((row) => row.expected_satoshis > 0)
-    .map((row) => MathBN.div(MathBN.mult(row.fiat_amount, row.paid_satoshis), row.expected_satoshis))
-
-  return MathBN.sub(total, ...paid).toNumber()
+  return MathBN.sub(total, ...paidValues(rows)).toNumber()
 }
 
 /**
@@ -101,8 +116,8 @@ export function confirmedOutputs(
  * required confirmations reach the quoted amount, or once every counted
  * output is confirmed (a payment that stays short). An output that never
  * confirms therefore cannot hold back a confirmed full payment. What was paid
- * is valued at the rate the address was quoted at, and never changes after
- * settlement.
+ * is valued at the rate the address was quoted at. An address whose only
+ * payment was dropped by the network waits for a payment again.
  */
 export function judgeRow(
   row: AddressRow,
@@ -111,14 +126,18 @@ export function judgeRow(
   settings: Settings,
   now: number
 ): AddressPatch {
-  if (row.status === "settled" || row.status === "canceled" || row.canceled_at) {
+  if (row.status === "settled" || row.status === "canceled") {
     return {}
+  }
+
+  if (row.canceled_at) {
+    return { status: "canceled" }
   }
 
   const counted = outputs.filter((output) => output.kind === "counted")
 
   if (!counted.length) {
-    return {}
+    return row.status === "in_progress" ? { status: "new", confirmations: 0, txid: null } : {}
   }
 
   const confirmed = confirmedOutputs(outputs, tip, settings)
@@ -164,5 +183,45 @@ export function isOver(row: AddressRow, settings: Settings): boolean {
   return (
     row.status === "settled" &&
     isOverpaid(row.paid_satoshis, row.expected_satoshis, settings.overpaymentTolerance)
+  )
+}
+
+/**
+ * The address that completed a payment session, from all of its addresses in
+ * order. Each address is quoted for whatever the earlier ones left
+ * outstanding, so the session is paid once one of them settled with the
+ * satoshis it was quoted for, less `paymentTolerance`.
+ */
+export function paidRow(rows: AddressRow[], settings: Settings): AddressRow | undefined {
+  return rows.find((row) => row.status === "settled" && !isShort(row, settings))
+}
+
+/**
+ * The address of a payment session that the customer and Medusa are shown:
+ * the one that completed the payment, else the last one with a payment on its
+ * way, else the last one handed out.
+ */
+export function activeRow(rows: AddressRow[], settings: Settings): AddressRow {
+  return (
+    paidRow(rows, settings) ??
+    [...rows].reverse().find((row) => row.status === "in_progress") ??
+    rows[rows.length - 1]
+  )
+}
+
+/**
+ * Whether an address of a payment session holds more than was due on it: more
+ * than its own amount, or a payment when an earlier address had completed the
+ * session.
+ */
+export function isOverInSession(row: AddressRow, rows: AddressRow[], settings: Settings): boolean {
+  const paid = paidRow(rows, settings)
+
+  return (
+    isOver(row, settings) ||
+    (row.status === "settled" &&
+      row.paid_satoshis > 0 &&
+      paid !== undefined &&
+      row.sequence_no > paid.sequence_no)
   )
 }

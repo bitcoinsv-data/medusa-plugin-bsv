@@ -11,7 +11,7 @@ const A0 = addressAt(0)
 async function claim(
   store: MemoryStore,
   txid: string,
-  kind: "counted" | "late" | "before_issue",
+  kind: "counted" | "late" | "before_issue" | "rejected",
   address = A0,
   satoshis = 5_000,
   seenAt = Date.now() + 60_000
@@ -98,6 +98,50 @@ describe("adminOrderView", () => {
     await store.clearAlert(`failed_to_confirm:${A0}:txC`)
     ;[view] = await adminOrderView(store, [session()])
     expect(view.failed_to_confirm).toBe(false)
+  })
+
+  it("keeps the order of a payment that the network dropped, with nothing received", async () => {
+    const store = new MemoryStore()
+
+    await seed(store, row())
+    expect(await adminOrderView(store, [session({ paid_fiat: 0 })])).toEqual([])
+    await claim(store, "txR", "rejected", A0, 100_000)
+
+    const [view] = await adminOrderView(store, [session({ paid_fiat: 0 })])
+
+    expect(view).toMatchObject({ paid_fiat: 0, due_fiat: 100, underpaid: false })
+    expect(view.payments[0]).toMatchObject({ payment_status: 0, outputs: [], late: [], extra: [] })
+  })
+
+  it("judges every address of a session: the one that was completed later, and money after it", async () => {
+    const store = new MemoryStore()
+    const settings = settingsFor({ xpub: "x" })
+    const first = settledRow()
+    const second = settledRow({
+      id: addressAt(1),
+      derivation_index: 1,
+      sequence_no: 1,
+      fiat_amount: 40,
+      expected_satoshis: 40_000,
+      paid_satoshis: 40_000,
+      paid_fiat: 40,
+    })
+    const waiting = { ...second, status: "new" as const, settled_at: null, paid_satoshis: 0, paid_fiat: 0 }
+    const badges = async (item: typeof first, all: (typeof first)[]) =>
+      badgesOf(item, await viewOf(store, item, [], settings), settings, all)
+
+    expect(await badges(first, [first, second])).toEqual([])
+    expect(await badges(second, [first, second])).toEqual([BADGE.overpaid])
+    expect(await badges(waiting, [first, waiting])).toEqual([])
+
+    const short = { ...first, paid_satoshis: 60_000, paid_fiat: 60 }
+
+    expect(await badges(short, [short, waiting])).toEqual([BADGE.underpaid])
+    expect(await badges(short, [short, second])).toEqual([])
+    // The rest is on its way to the first address.
+    expect(
+      await badges(short, [{ ...short, status: "in_progress" as const, settled_at: null }, waiting])
+    ).toEqual([])
   })
 
   it("marks an address of the test network", () => {

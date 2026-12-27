@@ -1,20 +1,29 @@
 import {
+  AddressChange,
   AddressPatch,
   AddressRow,
   BsvStore,
   OutputRow,
 } from "../../../modules/bsv-payment/store"
 import { scriptForAddress } from "../utils"
-import { isOverpaid, minimumAcceptedSatoshis, satoshisToBsvString } from "../utils/amounts"
-import { ChainReader, OperatorFact } from "../utils/chain/reader"
+import {
+  dueSatoshis,
+  isOverpaid,
+  minimumAcceptedSatoshis,
+  satoshisToBsvString,
+} from "../utils/amounts"
+import { ChainReader, ObservationResult, OperatorFact } from "../utils/chain/reader"
 import { ObservedOutput } from "../utils/chain/types"
 import { alertKey, raiseAlert } from "./alerts"
 import { captureVerdict } from "./gate"
 import {
   confirmedOutputs,
+  dueFiat,
   inProgressPatch,
+  isShort,
   judgeRow,
   kindFor,
+  paidRow,
   tipWindowId,
 } from "./ledger"
 import { AppContainer } from "./runtime"
@@ -33,29 +42,38 @@ export const LOW_FREQUENCY_INTERVAL_MS = HOUR_MS
 const EAGER_MS = 2 * HOUR_MS
 /** ... then hourly, until this age. */
 const GIVE_UP_MS = 3 * DAY_MS
+/**
+ * An unconfirmed payment was dropped by the network when two complete
+ * answers at least this far apart (2 minutes) do not list it, and no service
+ * finds its transaction.
+ */
+const DROPPED_AFTER_MS = 2 * 60 * 1000
 /** Rows read per run, oldest due first. */
 const MAX_DUE = 400
 const MAX_EMIT = 100
 
 /**
- * When an address with nothing in progress is read next. An unpaid address
- * is read at every run while it is younger than `ORDER_AGE_THRESHOLD_MS` or
- * would stop being read within the next interval, otherwise once per
- * interval. A settled or canceled address is read once per interval for the
- * rest of its window.
+ * When an address with nothing in progress is read next. An unpaid address,
+ * or one that settled short (`short`) and may still receive the rest, is read
+ * at every run while it is younger than `ORDER_AGE_THRESHOLD_MS` or would
+ * stop being read within the next interval, otherwise once per interval. An
+ * address paid in full, or canceled, is read once per interval for the rest
+ * of its window.
  */
 export function idleCheckAt(
-  row: Pick<AddressRow, "issued_at" | "watch_until" | "status" | "canceled_at">,
+  row: Pick<AddressRow, "issued_at" | "watch_until" | "status" | "canceled_at"> & {
+    short?: boolean
+  },
   now: number
 ): number {
-  const unpaid = row.status === "new" && !row.canceled_at
+  const unpaid = (row.status === "new" && !row.canceled_at) || Boolean(row.short)
 
   if (!unpaid) {
     return now + LOW_FREQUENCY_INTERVAL_MS
   }
 
   const young = now - row.issued_at <= ORDER_AGE_THRESHOLD_MS
-  const endsSoon = row.watch_until - now <= LOW_FREQUENCY_INTERVAL_MS
+  const endsSoon = row.watch_until > now && row.watch_until - now <= LOW_FREQUENCY_INTERVAL_MS
 
   return young || endsSoon ? now : now + LOW_FREQUENCY_INTERVAL_MS
 }
@@ -63,6 +81,10 @@ export function idleCheckAt(
 /** The payment session id of an address, for the lines the merchant reads. */
 function sessionOf(row: AddressRow): string {
   return row.session_id ?? row.idempotency_key ?? ""
+}
+
+function outputId(output: Pick<ObservedOutput, "txid" | "vout">): string {
+  return `${output.txid}:${output.vout}`
 }
 
 interface Logger {
@@ -129,7 +151,9 @@ export class PaymentChecker {
     // stored: the stored tip, which new addresses are stamped with, comes
     // from the data services alone.
     const tip =
-      options.tip !== undefined && options.tip > 0 ? options.tip : await this.refreshTip_(now)
+      options.tip !== undefined && options.tip > 0
+        ? { height: options.tip, fresh: true }
+        : await this.refreshTip_(now)
     const due = targeted
       ? (await store.addressesById(options.only!)).filter(
           (row) =>
@@ -155,7 +179,7 @@ export class PaymentChecker {
 
         summary.read += 1
 
-        if (await this.apply_(row, seen.outputs, seen.reportedBy.join(","), tip, now)) {
+        if (await this.apply_(row, seen, tip, now)) {
           summary.changed += 1
         }
       }
@@ -167,42 +191,67 @@ export class PaymentChecker {
     return summary
   }
 
-  private async refreshTip_(now: number): Promise<number | null> {
+  private async refreshTip_(now: number): Promise<{ height: number | null; fresh: boolean }> {
     const { store, reader } = this.deps
     const fresh = await reader.tip()
 
     if (fresh) {
       await store.setWindow(tipWindowId(this.deps.xpubId), { value: `${fresh.height}:${now}` })
 
-      return fresh.height
+      return { height: fresh.height, fresh: true }
     }
 
     // A tip that is too old only understates the confirmations, which is the safe side.
     const stored = await store.getWindow(tipWindowId(this.deps.xpubId))
 
-    return stored?.value ? Number(stored.value.split(":")[0]) : null
+    return { height: stored?.value ? Number(stored.value.split(":")[0]) : null, fresh: false }
   }
 
   /** Records what was seen on one address. True when it changed. */
   private async apply_(
     initial: AddressRow,
-    observed: ObservedOutput[],
-    reportedBy: string,
-    tip: number | null,
+    seen: ObservationResult,
+    chain: { height: number | null; fresh: boolean },
     now: number
   ): Promise<boolean> {
     const { store, settings, logger } = this.deps
-    const row = initial
+    const observed = seen.outputs
+    const tip = chain.height
+    // Whether this run knows enough to say that a payment did not confirm.
+    let certain = chain.fresh && seen.complete
+    let row = initial
     let changed = false
     const known = new Map(
       (await store.listOutputs([row.id])).map((output) => [output.id, output])
     )
 
+    if (await this.bringsRest_(row, observed, known)) {
+      const open = { status: "in_progress" as const, settled_at: null }
+
+      // Written before the output is recorded, so that a stop in between
+      // leaves an address that is judged again.
+      if (!(await store.updateAddress(row.id, open, { settledAt: row.settled_at! }))) {
+        return false
+      }
+
+      row = { ...row, ...open }
+    }
+
     for (const output of observed) {
-      const id = `${output.txid}:${output.vout}`
+      const id = outputId(output)
       const existing = known.get(id)
 
       if (existing) {
+        if (existing.kind === "rejected") {
+          // The network has the dropped payment again. The alert first: when
+          // the output is not changed after it, the next run does both again.
+          await store.clearAlert(
+            alertKey({ kind: "payment_dropped", address: row.id, txid: output.txid })
+          )
+          await store.setOutputKind(id, kindFor(row, output.height), "rejected")
+          changed = true
+        }
+
         if (output.height !== null && existing.block_height === null) {
           await store.setOutputHeight(id, output.height)
           changed = true
@@ -220,7 +269,7 @@ export class PaymentChecker {
         satoshis: output.satoshis,
         block_height: output.height,
         first_seen_at: now,
-        reported_by: reportedBy,
+        reported_by: seen.reportedBy.join(","),
         kind,
       })
 
@@ -245,7 +294,24 @@ export class PaymentChecker {
 
     let outputs = await store.listOutputs([row.id])
 
+    if (
+      row.status === "in_progress" &&
+      !row.canceled_at &&
+      seen.complete &&
+      (await this.setAsideDropped_(row, outputs, observed, now))
+    ) {
+      outputs = await store.listOutputs([row.id])
+      changed = true
+    }
+
     if (row.status === "canceled" || row.canceled_at) {
+      // Counted by a run that was reading the address when it was canceled.
+      for (const output of outputs.filter((item) => item.kind === "counted")) {
+        await store.setOutputKind(output.id, "late")
+        output.kind = "late"
+        changed = true
+      }
+
       await this.paidLate_(row, outputs)
     }
 
@@ -258,6 +324,7 @@ export class PaymentChecker {
       const gated = await this.gate_(row, outputs, tip, now)
 
       outputs = gated.outputs
+      certain = certain && gated.answered
 
       if (!gated.ok) {
         const counted = outputs.filter((output) => output.kind === "counted")
@@ -282,13 +349,15 @@ export class PaymentChecker {
       changed = true
     }
 
-    const settled = (patch.status ?? row.status) === "settled"
+    const settling = patch.status === "settled"
+    // The last read of an address, after its window, is done with a complete answer only.
+    const checked = seen.complete || row.watch_until > now ? { last_checked_at: now } : {}
     const next: AddressPatch = {
       ...patch,
-      last_checked_at: now,
+      ...checked,
     }
 
-    if (settled && !row.settled_at) {
+    if (settling) {
       next.watch_until = Math.max(row.watch_until, now + settings.watchDays * DAY_MS)
     }
 
@@ -306,6 +375,7 @@ export class PaymentChecker {
             watch_until: next.watch_until ?? row.watch_until,
             status: patch.status ?? row.status,
             canceled_at: row.canceled_at,
+            short: isShort({ ...row, ...patch }, settings),
           },
           now
         )
@@ -319,21 +389,50 @@ export class PaymentChecker {
       // A row settled before this read keeps what it settled with: only the
       // time of this read and of the next one are written.
       await store.updateAddress(row.id, {
-        last_checked_at: now,
+        ...checked,
         next_check_at: next.next_check_at,
       })
 
       return changed
     }
 
-    // A run that started long ago must not undo what a newer run settled.
-    const written = await store.updateAddress(
-      row.id,
-      next,
-      patch.status === "settled" ? {} : { notSettled: true }
-    )
+    // Nothing is written over what happened since this run read the row: the
+    // session was canceled, a new price was set, or another run was faster.
+    const guard = {
+      status: row.status,
+      quoteVersion: row.quote_version,
+      observedSeq: row.observed_seq,
+    }
+    let written: boolean
 
-    if (written && row.status === "new" && patch.status === "in_progress") {
+    if (settling) {
+      // A payment that confirms after its deadline is captured as usual, and
+      // the flag goes. First, so that a stop in between does not leave it.
+      for (const txid of new Set(outputs.map((output) => output.txid))) {
+        await store.clearAlert(alertKey({ kind: "failed_to_confirm", address: row.id, txid }))
+      }
+
+      // Together, so that a stop in between never leaves the rest counted and
+      // still asked for, nor an output counted that the row did not settle with.
+      written = await store.updateAddresses(
+        [
+          { address: row.id, patch: next, guard },
+          ...(await this.lowerLater_({ ...row, ...patch }, row.paid_satoshis)),
+        ],
+        this.unconfirmed_(outputs, tip)
+      )
+    } else {
+      written = await store.updateAddress(row.id, next, guard)
+    }
+
+    if (!written) {
+      // The next run reads the row as it is now.
+      await store.updateAddress(row.id, { next_check_at: now })
+
+      return changed
+    }
+
+    if (row.status === "new" && patch.status === "in_progress") {
       const seen = outputs
         .filter((output) => output.kind === "counted")
         .reduce((sum, output) => sum + output.satoshis, 0)
@@ -343,28 +442,174 @@ export class PaymentChecker {
       )
     }
 
-    if (written && (patch.status ?? row.status) === "in_progress") {
+    if (certain && (patch.status ?? row.status) === "in_progress") {
       await this.failedToConfirm_(row, outputs, now)
     }
 
-    if (written && patch.status === "settled" && row.status !== "settled") {
-      // A payment that confirms after its deadline is captured as usual, and the flag goes.
-      for (const txid of new Set(outputs.map((output) => output.txid))) {
-        await store.clearAlert(alertKey({ kind: "failed_to_confirm", address: row.id, txid }))
-      }
-
-      await this.setAsideUnconfirmed_(outputs, tip)
-
-      if (
-        isOverpaid(patch.paid_satoshis ?? 0, row.expected_satoshis, settings.overpaymentTolerance)
-      ) {
-        logger.warn(
-          `BSV payment on ${row.id} overpaid: received ${patch.paid_fiat} ${row.currency_code.toUpperCase()} for ${row.fiat_amount} ${row.currency_code.toUpperCase()}. Refund the difference from your wallet.`
-        )
-      }
+    if (
+      settling &&
+      isOverpaid(patch.paid_satoshis ?? 0, row.expected_satoshis, settings.overpaymentTolerance)
+    ) {
+      logger.warn(
+        `BSV payment on ${row.id} overpaid: received ${patch.paid_fiat} ${row.currency_code.toUpperCase()} for ${row.fiat_amount} ${row.currency_code.toUpperCase()}. Refund the difference from your wallet.`
+      )
     }
 
     return changed
+  }
+
+  /**
+   * Whether a settled address now receives the rest of its payment: it came
+   * up short, no other address completed the payment session, and an output
+   * that counts has arrived.
+   */
+  private async bringsRest_(
+    row: AddressRow,
+    observed: ObservedOutput[],
+    known: Map<string, OutputRow>
+  ): Promise<boolean> {
+    const { store, settings } = this.deps
+
+    if (row.settled_at === null || !isShort(row, settings)) {
+      return false
+    }
+
+    const arrived = observed.some((output) => {
+      const existing = known.get(outputId(output))
+
+      return (
+        (!existing || existing.kind === "rejected") &&
+        kindFor({ ...row, status: "in_progress" }, output.height) === "counted"
+      )
+    })
+
+    if (!arrived) {
+      return false
+    }
+
+    return !(await this.sessionPaid_(row))
+  }
+
+  /** Whether one address of the payment session, this one or another, completed the payment. */
+  private async sessionPaid_(row: AddressRow): Promise<boolean> {
+    const { store, settings } = this.deps
+    const session = row.idempotency_key ? await store.listByKey(row.idempotency_key) : [row]
+
+    return Boolean(paidRow(session, settings))
+  }
+
+  /**
+   * The addresses handed out after this one were quoted for what it had left
+   * outstanding. When more came in on it since (`before` is what it had been
+   * paid) and the payment is still short, they ask for that much less, at the
+   * price they were quoted at: these are the changes to make.
+   */
+  private async lowerLater_(row: AddressRow, before: number): Promise<AddressChange[]> {
+    const { store, settings } = this.deps
+
+    if (!row.idempotency_key || row.paid_satoshis <= before || !isShort(row, settings)) {
+      return []
+    }
+
+    const more = [{ ...row, paid_satoshis: row.paid_satoshis - before }]
+    const changes: AddressChange[] = []
+
+    for (const later of await store.listByKey(row.idempotency_key)) {
+      const fiat = dueFiat(later.fiat_amount, more)
+
+      if (later.sequence_no <= row.sequence_no || later.canceled_at || fiat <= 0) {
+        continue
+      }
+
+      changes.push({
+        address: later.id,
+        patch: {
+          fiat_amount: fiat,
+          expected_satoshis: dueSatoshis(fiat, later.bsv_price),
+          quote_version: later.quote_version + 1,
+        },
+        guard: { quoteVersion: later.quote_version },
+      })
+    }
+
+    return changes
+  }
+
+  /**
+   * Sets aside the unconfirmed payments that the network dropped, so that the
+   * customer can pay again, and tells the merchant. True when there was one.
+   * It counts again if it comes back.
+   */
+  private async setAsideDropped_(
+    row: AddressRow,
+    outputs: OutputRow[],
+    observed: ObservedOutput[],
+    now: number
+  ): Promise<boolean> {
+    const { store, reader } = this.deps
+    const listed = new Set(observed.map(outputId))
+    const missingId = (output: OutputRow) => `missing:${output.id}`
+    // The merchant may have been told already, by a run that stopped there.
+    const forget = (output: OutputRow) =>
+      store.clearAlert(alertKey({ kind: "payment_dropped", address: row.id, txid: output.txid }))
+    const gone: OutputRow[] = []
+
+    for (const output of outputs) {
+      if (output.kind !== "counted" || output.block_height !== null) {
+        continue
+      }
+
+      const since = (await store.getWindow(missingId(output)))?.value
+
+      if (listed.has(output.id)) {
+        if (since) {
+          await forget(output)
+          await store.setWindow(missingId(output), { until: now })
+        }
+      } else if (!since) {
+        await store.setWindow(missingId(output), { value: String(now), until: now + DAY_MS })
+      } else if (now - Number(since) >= DROPPED_AFTER_MS) {
+        gone.push(output)
+      }
+    }
+
+    if (!gone.length) {
+      return false
+    }
+
+    const answers = await reader.confirmTransactions(gone.map((output) => output.txid))
+    // Another address of the session may have completed the payment.
+    const paid = await this.sessionPaid_(row)
+    let dropped = false
+
+    for (const output of gone) {
+      if (answers.get(output.txid)?.length) {
+        // A service still has the transaction: the wait starts again.
+        await forget(output)
+        await store.setWindow(missingId(output), { value: String(now), until: now + DAY_MS })
+        continue
+      }
+
+      if (!answers.silent?.get(output.txid)) {
+        continue
+      }
+
+      // Told first: after a stop in between, the next run does both again.
+      await this.alert_({
+        kind: "payment_dropped",
+        address: row.id,
+        satoshis: output.satoshis,
+        txid: output.txid,
+        session_id: row.session_id ?? row.idempotency_key,
+        message: `BSV payment session ${sessionOf(row)}: transaction reverted or dropped, ${satoshisToBsvString(output.satoshis)} BSV (txid ${output.txid}).${paid ? "" : " Order remains unpaid."}`,
+        level: "warn",
+      })
+      await store.setOutputKind(output.id, "rejected")
+      await store.setWindow(missingId(output), { until: now })
+      dropped = true
+    }
+
+    return dropped
   }
 
   /**
@@ -472,18 +717,20 @@ export class PaymentChecker {
    * The heights of those answers replace the stored ones, so a reorg before
    * capture is followed and the row is judged again on the new block.
    * Returns the outputs as they stand after that, whether the gate passed,
-   * and whether a height moved.
+   * whether a height moved, and whether the services answered for every
+   * transaction, be it that they do not have it.
    */
   private async gate_(
     row: AddressRow,
     initial: OutputRow[],
     tip: number | null,
     now: number
-  ): Promise<{ ok: boolean; outputs: OutputRow[]; moved: boolean }> {
+  ): Promise<{ ok: boolean; outputs: OutputRow[]; moved: boolean; answered: boolean }> {
     const { store, reader, settings, logger } = this.deps
     const script = scriptForAddress(row.id)
     let outputs = initial
     let moved = false
+    let answered = true
     const facts = new Map<string, OperatorFact[]>()
 
     // A moved height can change which outputs have enough confirmations, so
@@ -492,7 +739,7 @@ export class PaymentChecker {
       const judged = judgeRow(row, outputs, tip, settings, now)
 
       if (judged.status !== "settled") {
-        return { ok: false, outputs, moved }
+        return { ok: false, outputs, moved, answered }
       }
 
       const counting = confirmedOutputs(outputs, tip, settings)
@@ -506,6 +753,8 @@ export class PaymentChecker {
         for (const [txid, answers] of read) {
           facts.set(txid, answers)
         }
+
+        answered &&= unread.every((txid) => read.get(txid)?.length || read.silent?.get(txid))
       }
 
       const verdict = captureVerdict(counting, facts, script, settings)
@@ -544,7 +793,7 @@ export class PaymentChecker {
       }
 
       if (verdict.ok) {
-        return { ok: true, outputs, moved }
+        return { ok: true, outputs, moved, answered }
       }
 
       // The outputs that passed may cover the amount due on their own. An
@@ -572,10 +821,10 @@ export class PaymentChecker {
         continue
       }
 
-      return { ok: false, outputs, moved }
+      return { ok: false, outputs, moved, answered }
     }
 
-    return { ok: false, outputs, moved }
+    return { ok: false, outputs, moved, answered }
   }
 
   /**
@@ -583,18 +832,14 @@ export class PaymentChecker {
    * towards it, and are never counted later. A settled address ignores what
    * comes after.
    */
-  private async setAsideUnconfirmed_(
-    outputs: OutputRow[],
-    tip: number | null
-  ): Promise<void> {
-    const { store, settings } = this.deps
-    const confirmed = new Set(confirmedOutputs(outputs, tip, settings).map((output) => output.id))
+  private unconfirmed_(outputs: OutputRow[], tip: number | null): string[] {
+    const confirmed = new Set(
+      confirmedOutputs(outputs, tip, this.deps.settings).map((output) => output.id)
+    )
 
-    for (const output of outputs) {
-      if (output.kind === "counted" && !confirmed.has(output.id)) {
-        await store.setOutputKind(output.id, "late")
-      }
-    }
+    return outputs
+      .filter((output) => output.kind === "counted" && !confirmed.has(output.id))
+      .map((output) => output.id)
   }
 
   private alert_(alert: Parameters<typeof raiseAlert>[1]): Promise<boolean> {
@@ -605,22 +850,15 @@ export class PaymentChecker {
 
   private async emitPending_(now: number): Promise<number> {
     const { store, deps } = { store: this.deps.store, deps: this.deps }
-    const pending = await store.unappliedAddresses(MAX_EMIT, this.keys)
+    // The order_not_placed alert went out at the first failure.
+    const pending = await store.unappliedAddresses(MAX_EMIT, this.keys, {
+      eagerSince: now - EAGER_MS,
+      againBefore: now - HOUR_MS,
+      giveUpBefore: now - GIVE_UP_MS,
+    })
     let emitted = 0
 
     for (const row of pending) {
-      const age = now - (row.observed_at ?? now)
-      const since = row.last_emitted_at === null ? Infinity : now - row.last_emitted_at
-
-      // The order_not_placed alert went out at the first failure.
-      if (age > GIVE_UP_MS) {
-        continue
-      }
-
-      if (age > EAGER_MS && since < HOUR_MS) {
-        continue
-      }
-
       await deps.emit(deps.provider, row.id)
       await store.updateAddress(row.id, { last_emitted_at: now })
       emitted += 1

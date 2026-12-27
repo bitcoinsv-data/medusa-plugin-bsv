@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "fs"
 import path from "path"
 import { Pool } from "pg"
 
-import { AddressRow, BsvStore, PgStore } from "../store"
+import { AddressRow, AnnounceTimes, BsvStore, PgStore } from "../store"
 import { row } from "../../../providers/bsv/core/__tests__/helpers"
 import { MemoryStore } from "./memory-store"
 
@@ -24,7 +24,7 @@ function watchCases(make: () => Promise<{ store: BsvStore; xpub: string; id: (na
       )
 
     await add("confirming", { status: "in_progress" })
-    await add("canceled", { status: "canceled", canceled_at: now - 86_400_000 })
+    await add("canceled", { status: "canceled", canceled_at: now - 86_400_000, last_checked_at: now - 1 })
     await add("open", { status: "new", watch_until: now + 86_400_000 })
 
     const due = await store.dueAddresses(now, 10, [xpub])
@@ -46,6 +46,191 @@ function watchCases(make: () => Promise<{ store: BsvStore; xpub: string; id: (na
     expect(await store.claimAlert(key)).toBe(true)
   })
 }
+
+/** The rules the check job and the provider rely on, the same on both stores. */
+function sharedCases(make: () => Promise<{ store: BsvStore; xpub: string; id: (name: string) => string }>) {
+  const HOUR = 3_600_000
+  const DAY = 24 * HOUR
+  const setUp = async () => {
+    const { store, xpub, id } = await make()
+
+    return {
+      store,
+      xpub,
+      id,
+      add: (name: string, over: Partial<AddressRow> = {}) =>
+        store.insertAddress(
+          row({
+            id: id(name),
+            xpub_id: xpub,
+            idempotency_key: `key-${id(name)}`,
+            derivation_index: Math.floor(Math.random() * 1e9),
+            ...over,
+          })
+        ),
+      claim: (name: string, txid: string, kind: "counted" | "late" | "before_issue" = "counted") =>
+        store.claimOutput({
+          id: `${id(txid)}:0`,
+          txid: id(txid),
+          vout: 0,
+          address: id(name),
+          satoshis: 5,
+          block_height: null,
+          first_seen_at: Date.now(),
+          reported_by: "x",
+          kind,
+        }),
+    }
+  }
+
+  it("changes several addresses together, or none of them when one is not as expected", async () => {
+    const { store, id, add } = await setUp()
+
+    await add("one", { quote_version: 3 })
+    await add("two", { quote_version: 5 })
+
+    const change = (version: number) =>
+      store.updateAddresses([
+        { address: id("one"), patch: { fiat_amount: 60 }, guard: { quoteVersion: 3 } },
+        { address: id("two"), patch: { fiat_amount: 40 }, guard: { quoteVersion: version } },
+      ])
+    const amounts = async () =>
+      (await Promise.all(["one", "two"].map((name) => store.getAddress(id(name))))).map(
+        (item) => item!.fiat_amount
+      )
+    const before = await amounts()
+
+    expect(await change(4)).toBe(false)
+    expect(await amounts()).toEqual(before)
+    expect(await change(5)).toBe(true)
+    expect(await amounts()).toEqual([60, 40])
+  })
+
+  it("sets outputs aside together with a settlement, or not at all when the row is not as expected", async () => {
+    const { store, id, add, claim } = await setUp()
+
+    await add("one", { observed_seq: 7 })
+    await claim("one", "a")
+    await claim("one", "b")
+
+    const settle = (observedSeq: number) =>
+      store.updateAddresses(
+        [{ address: id("one"), patch: { paid_satoshis: 5 }, guard: { status: "new", observedSeq } }],
+        [`${id("b")}:0`]
+      )
+    const kinds = async () =>
+      Object.fromEntries((await store.listOutputs([id("one")])).map(({ txid, kind }) => [txid, kind]))
+
+    expect(await settle(6)).toBe(false)
+    expect(await kinds()).toEqual({ [id("a")]: "counted", [id("b")]: "counted" })
+    expect((await store.getAddress(id("one")))!.paid_satoshis).toBe(0)
+
+    expect(await settle(7)).toBe(true)
+    expect(await kinds()).toEqual({ [id("a")]: "counted", [id("b")]: "late" })
+    expect((await store.getAddress(id("one")))!.paid_satoshis).toBe(5)
+  })
+
+  it("reads an address once more after its window, behind the open ones, and for 7 days at most", async () => {
+    const { store, xpub, id, add } = await setUp()
+    const now = Math.floor(Date.now() / 1000) * 1000
+    const ended = (watch_until: number, last_checked_at: number | null) => ({
+      next_check_at: now - 9 * DAY,
+      watch_until,
+      last_checked_at,
+    })
+
+    await add("read-before-the-end", ended(now - HOUR, now - HOUR - 1))
+    await add("read-at-the-end", ended(now - HOUR, now - HOUR))
+    await add("never-read", ended(now - 2 * HOUR, null))
+    await add("too-old", ended(now - 7 * DAY, null))
+    await add("open", { next_check_at: now - 1000, watch_until: now + DAY })
+
+    const due = async (limit: number) =>
+      (await store.dueAddresses(now, limit, [xpub])).map((item) => item.id)
+
+    expect((await due(10)).slice(1).sort()).toEqual([id("read-before-the-end"), id("never-read")].sort())
+    expect(await due(1)).toEqual([id("open")])
+  })
+
+  it("announces what is due only, the longest waiting first, so rows that wait or were given up leave the room", async () => {
+    const { store, xpub, id, add } = await setUp()
+    const now = Date.now()
+    const seen = (observed: number | null, emitted: number | null) => ({
+      observed_seq: 1,
+      observed_at: observed,
+      last_emitted_at: emitted,
+    })
+
+    await add("fresh", seen(now - HOUR, now - 1000))
+    await add("never", seen(now - 5 * DAY, null))
+    await add("hourly-due", seen(now - 5 * HOUR, now - 2 * HOUR))
+    await add("hourly-waits", seen(now - 5 * HOUR, now - HOUR / 2))
+    await add("given-up", seen(now - 4 * DAY, now - 2 * DAY))
+    await add("applied", { ...seen(now - HOUR, null), applied_seq: 1 })
+
+    const times: AnnounceTimes = {
+      eagerSince: now - 2 * HOUR,
+      againBefore: now - HOUR,
+      giveUpBefore: now - 3 * DAY,
+    }
+    const list = async (limit: number) =>
+      (await store.unappliedAddresses(limit, [xpub], times)).map((item) => item.id)
+
+    expect(await list(10)).toEqual([id("never"), id("hourly-due"), id("fresh")])
+    expect(await list(2)).toEqual([id("never"), id("hourly-due")])
+    expect(await store.unappliedAddresses(10, [`${xpub}-other`], times)).toEqual([])
+  })
+
+  it("writes only while the row has the status, or the settlement time, it was read with", async () => {
+    const { store, id, add } = await setUp()
+    const at = 1_796_299_200_123
+
+    await add("seen", { status: "in_progress" })
+    await add("settled", { status: "settled", settled_at: at })
+
+    expect(await store.updateAddress(id("seen"), { fiat_amount: 1 }, { status: "new" })).toBe(false)
+    expect(await store.updateAddress(id("seen"), { fiat_amount: 1 }, { status: "in_progress" })).toBe(true)
+
+    const open = { status: "in_progress" as const, settled_at: null }
+
+    expect(await store.updateAddress(id("settled"), open, { settledAt: at + 1 })).toBe(false)
+    expect(await store.updateAddress(id("settled"), open, { settledAt: at })).toBe(true)
+    expect(await store.updateAddress(id("settled"), open, { settledAt: at })).toBe(false)
+    expect((await store.getAddress(id("settled")))!).toMatchObject(open)
+  })
+
+  it("moves an output from the kind it is said to have, and lists only addresses that hold money", async () => {
+    const { store, xpub, id, add, claim } = await setUp()
+    const kind = async () => (await store.listOutputs([id("a")]))[0].kind
+    const listed = async () =>
+      (await store.listReceivedAddresses({ q: id("a") })).filter((item) => item.xpub_id === xpub).length
+
+    await add("a")
+    await claim("a", "tx")
+    expect(await listed()).toBe(1)
+
+    await store.setOutputKind(`${id("tx")}:0`, "rejected")
+    expect(await kind()).toBe("rejected")
+    expect(await listed()).toBe(0)
+    expect(await store.countReceivedAddresses({ q: id("a") })).toBe(0)
+
+    await store.setOutputKind(`${id("tx")}:0`, "late")
+    expect(await kind()).toBe("rejected")
+    await store.setOutputKind(`${id("tx")}:0`, "counted", "rejected")
+    expect(await kind()).toBe("counted")
+    expect(await listed()).toBe(1)
+  })
+}
+
+describe("MemoryStore rules", () => {
+  let n = 0
+
+  sharedCases(async () => {
+    n += 1
+
+    return { store: new MemoryStore(), xpub: `acct-r${n}`, id: (name) => `${name}-${n}` }
+  })
+})
 
 describe("MemoryStore release 1.0.1 queries", () => {
   let n = 0
@@ -99,6 +284,30 @@ describeDb("PgStore on PostgreSQL", () => {
         const result = await pool.query(text, bindings as unknown[])
 
         return { rows: result.rows }
+      },
+      transaction: async (work) => {
+        const client = await pool.connect()
+
+        try {
+          await client.query("begin")
+          const result = await work({
+            raw: async (sql, bindings = []) => {
+              let index = 0
+              const text = sql.replace(/\?/g, () => `$${++index}`)
+
+              return { rows: (await client.query(text, bindings as unknown[])).rows }
+            },
+          })
+
+          await client.query("commit")
+
+          return result
+        } catch (error) {
+          await client.query("rollback")
+          throw error
+        } finally {
+          client.release()
+        }
       },
     })
   })
@@ -165,7 +374,7 @@ describeDb("PgStore on PostgreSQL", () => {
   it("does not write a settled row when asked to guard against it", async () => {
     await store.insertAddress(address("addr-s", { status: "settled", settled_at: Date.now() }))
 
-    expect(await store.updateAddress("addr-s", { fiat_amount: 1 }, { notSettled: true })).toBe(false)
+    expect(await store.updateAddress("addr-s", { fiat_amount: 1 }, { status: "new" })).toBe(false)
   })
 
   it("allows one row for a session and sequence number, and finds it", async () => {
@@ -344,18 +553,34 @@ describeDb("PgStore on PostgreSQL", () => {
       address("due-2", { xpub_id: "acct-due", next_check_at: now + 1e6, watch_until: now + 1e6 })
     )
     await store.insertAddress(
-      address("due-3", { xpub_id: "acct-due", next_check_at: now - 10, watch_until: now - 1 })
+      address("due-3", { xpub_id: "acct-due", next_check_at: now - 10, watch_until: now - 1, last_checked_at: now })
     )
     await store.insertAddress(address("due-4", { xpub_id: "acct-due", observed_seq: 2, applied_seq: 1 }))
 
-    const due = (await store.dueAddresses(now, 10, "acct-due")).map((item) => item.id)
+    const due = (await store.dueAddresses(now, 10, ["acct-due"])).map((item) => item.id)
 
     expect(due).toContain("due-1")
     expect(due).not.toContain("due-2")
     expect(due).not.toContain("due-3")
-    expect((await store.unappliedAddresses(10, "acct-due")).map((item) => item.id)).toEqual([
-      "due-4",
-    ])
+    expect(
+      (
+        await store.unappliedAddresses(10, ["acct-due"], {
+          eagerSince: now,
+          againBefore: now,
+          giveUpBefore: now,
+        })
+      ).map((item) => item.id)
+    ).toEqual(["due-4"])
+  })
+
+  describe("rules", () => {
+    let n = 0
+
+    sharedCases(async () => {
+      n += 1
+
+      return { store, xpub: `acct-r${n}-${process.pid}`, id: (name) => `${name}-pgr${n}` }
+    })
   })
 
   describe("release 1.0.1 queries", () => {

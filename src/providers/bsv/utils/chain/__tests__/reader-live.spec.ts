@@ -51,6 +51,7 @@ describe("reads for a live notice", () => {
     expect(result.get(A1)).toEqual({
       outputs: [{ txid, vout: 0, satoshis: 1000, height: null }],
       reportedBy: ["electrumr"],
+      complete: true,
     })
     expect(calls).toHaveLength(0)
   })
@@ -59,7 +60,7 @@ describe("reads for a live notice", () => {
     const { reader: r, calls } = make()
     const result = await r.readAddresses([{ address: A1, script: A1_SCRIPT }])
 
-    expect(result.get(A1)).toEqual({ outputs: [], reportedBy: ["whatsonchain"] })
+    expect(result.get(A1)).toEqual({ outputs: [], reportedBy: ["whatsonchain"], complete: false })
     expect(calls).toHaveLength(1)
     expect(server.requests.some((item) => item.method.startsWith("blockchain.scripthash"))).toBe(false)
   })

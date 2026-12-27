@@ -87,6 +87,8 @@ interface Entry {
 export interface ObservationResult {
   outputs: ObservedOutput[]
   reportedBy: ChainProviderName[]
+  /** True when a service answered in full: a payment missing from it was not found. */
+  complete: boolean
 }
 
 /** One data service's own answer about one transaction. */
@@ -295,7 +297,7 @@ export class ChainReader {
     item: AddressObservation,
     name: ChainProviderName
   ): void {
-    const current = result.get(item.address) ?? { outputs: [], reportedBy: [] }
+    const current = result.get(item.address) ?? { outputs: [], reportedBy: [], complete: false }
     const known = new Map(current.outputs.map((output) => [`${output.txid}:${output.vout}`, output]))
 
     for (const output of item.outputs) {
@@ -309,6 +311,7 @@ export class ChainReader {
     }
 
     current.outputs = [...known.values()]
+    current.complete ||= !item.partial
 
     if (!current.reportedBy.includes(name)) {
       current.reportedBy.push(name)

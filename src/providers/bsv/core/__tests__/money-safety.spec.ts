@@ -142,7 +142,7 @@ describe("money safety", () => {
     expect(second.action).toBeDefined()
   })
 
-  it("Medusa's cancel after a failed authorization does not cancel a fully paid session", async () => {
+  it("Medusa's cancel after a failed authorization is refused for a fully paid session, so that Medusa keeps the payment", async () => {
     const { provider, store } = buildProvider()
 
     await seed(store, settledRow({ idempotency_key: "payses_1" }))
@@ -152,10 +152,12 @@ describe("money safety", () => {
 
     // payment-module authorizePaymentSession catch: cancelPayment(provider,
     // { data: session data, context: { idempotency_key: undefined } })
-    await provider.cancelPayment({
-      data: { session_id: "payses_1" },
-      context: { idempotency_key: undefined },
-    } as any)
+    await expect(
+      provider.cancelPayment({
+        data: { session_id: "payses_1" },
+        context: { idempotency_key: undefined },
+      } as any)
+    ).rejects.toThrow("Payment session with id: payses_1 can't be canceled because it has a captured payment")
 
     const after = await provider.getPaymentStatus({
       data: { session_id: "payses_1" },

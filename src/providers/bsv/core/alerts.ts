@@ -16,6 +16,10 @@ export type AlertKind =
   | "late_payment"
   /** A full payment did not confirm within the monitoring period. */
   | "failed_to_confirm"
+  /** The network dropped a payment before it confirmed. */
+  | "payment_dropped"
+  /** A payment confirmed for an order that was canceled. */
+  | "canceled_order_paid"
 
 export interface Alert {
   kind: AlertKind
@@ -52,6 +56,15 @@ interface StoredValue {
   next_at: number
   provider: string
   alert: Alert
+  /** When it was raised: an alert raised again after it was cleared is another one. */
+  raised_at?: number
+  /** Whether the event went out. */
+  event_sent?: boolean
+  /** Whether the notification is in Medusa Admin. */
+  notified?: boolean
+  /** What an earlier try found: the payment session may be deleted since. */
+  cart_id?: string | null
+  order_id?: string | null
 }
 
 /**
@@ -60,6 +73,8 @@ interface StoredValue {
  * one the alert is marked failed.
  */
 const RETRY_DELAYS_MS = [10_000, 60_000, ...Array(6).fill(600_000)]
+/** From this try on, the event goes out without the cart and the order when they cannot be read. */
+const WITHOUT_ORDER_FROM = 3
 
 /** Key of one alert in the database: once per payment and kind. */
 export function alertKey(alert: Pick<Alert, "kind" | "address" | "txid">): string {
@@ -68,13 +83,13 @@ export function alertKey(alert: Pick<Alert, "kind" | "address" | "txid">): strin
 
 /**
  * Tells the merchant about an unusual payment: a line in the log, an event
- * `bsv.payment.attention` on Medusa's event bus and, through the plugin's
- * subscriber, a notification in Medusa Admin. Raised once per payment and
- * kind: the alert is stored in the database first, and the log line is
- * written once. The event is sent at once when a container is there; one
- * that could not be sent stays pending and the check job sends it again.
- * Returns false when it was raised before. It never throws: the payment
- * check must go on when an alert cannot be delivered.
+ * `bsv.payment.attention` on Medusa's event bus and a notification in Medusa
+ * Admin. Raised once per payment and kind: the alert is stored in the
+ * database first, and the log line is written once. The event and the
+ * notification are sent at once when a container is there; what could not be
+ * sent stays pending and the check job sends it again. Returns false when it
+ * was raised before. It throws when the alert could not be stored, so that
+ * the caller does not go on as if the merchant had been told.
  */
 export async function raiseAlert(context: AlertContext, alert: Alert): Promise<boolean> {
   const { store, logger } = context
@@ -89,23 +104,22 @@ export async function raiseAlert(context: AlertContext, alert: Alert): Promise<b
     next_at: app ? now + RETRY_DELAYS_MS[0] : now,
     provider: context.provider,
     alert,
+    raised_at: now,
   }
-  let stored = true
 
   try {
     if (!(await store.claimAlert(key, JSON.stringify(value)))) {
       return false
     }
   } catch (error) {
-    stored = false
-    logger.error(`Could not record a BSV payment alert: ${(error as Error).message}`)
+    throw new Error(`Could not record a BSV payment alert: ${(error as Error).message}`)
   }
 
   log(alert.message)
 
   // Without a container the alert waits, pending, for the next job run.
   if (app) {
-    await send(store, app, logger, key, value, now, stored)
+    await send(store, app, logger, key, value, now)
   }
 
   return true
@@ -138,55 +152,48 @@ export async function deliverPendingAlerts(
     }
 
     if (value.state === "pending" && value.next_at <= now) {
-      await send(store, app, logger, item.key, value, now, true)
+      await send(store, app, logger, item.key, value, now)
     }
   }
 }
 
-/** One try at sending an alert's event, and its outcome recorded. */
+/** One try at sending what is left of an alert, and its outcome recorded. */
 async function send(
   store: BsvStore,
   app: AppContainer,
   logger: Logger,
   key: string,
   value: StoredValue,
-  now: number,
-  stored: boolean
+  now: number
 ): Promise<void> {
-  const { alert } = value
   const attempts = value.attempts + 1
-  let next: StoredValue
+  const next: StoredValue = { ...value, attempts }
 
-  try {
-    const { cart_id, order_id } = await lookUp(app, alert.session_id)
-    const bus = app.resolve(Modules.EVENT_BUS) as {
-      emit(message: { name: string; data: unknown }): Promise<void>
+  if (!next.notified) {
+    try {
+      await notify(app, key, value)
+      next.notified = true
+    } catch (error) {
+      logger.warn(`Failed to send notification: ${(error as Error).message}`)
     }
-
-    await bus.emit({
-      name: ALERT_EVENT,
-      data: {
-        provider_id: value.provider,
-        kind: alert.kind,
-        address: alert.address,
-        satoshis: alert.satoshis,
-        txid: alert.txid,
-        cart_id,
-        order_id,
-        message: alert.message,
-      },
-    })
-    next = { ...value, state: "sent", attempts }
-  } catch (error) {
-    logger.warn(`Could not send the ${ALERT_EVENT} event: ${(error as Error).message}`)
-    next =
-      attempts > RETRY_DELAYS_MS.length
-        ? { ...value, state: "failed", attempts }
-        : { ...value, attempts, next_at: now + RETRY_DELAYS_MS[attempts - 1] }
   }
 
-  if (!stored) {
-    return
+  if (!next.event_sent) {
+    try {
+      Object.assign(next, await links(app, next))
+      await emit(app, next)
+      next.event_sent = true
+    } catch (error) {
+      logger.warn(`Could not send the ${ALERT_EVENT} event: ${(error as Error).message}`)
+    }
+  }
+
+  if (next.notified && next.event_sent) {
+    next.state = "sent"
+  } else if (attempts > RETRY_DELAYS_MS.length) {
+    next.state = "failed"
+  } else {
+    next.next_at = now + RETRY_DELAYS_MS[attempts - 1]
   }
 
   try {
@@ -196,11 +203,76 @@ async function send(
   }
 }
 
+/**
+ * Shows an alert in the notifications of Medusa Admin, as Medusa's own export
+ * workflow tells admins about a background problem: a notification on the
+ * `feed` channel with the `admin-ui` template. Medusa writes only one
+ * notification per idempotency key, so another try never shows it twice.
+ */
+async function notify(app: AppContainer, key: string, value: StoredValue): Promise<void> {
+  const notifications = app.resolve(Modules.NOTIFICATION) as {
+    createNotifications(data: Record<string, unknown>): Promise<unknown>
+  }
+
+  await notifications.createNotifications({
+    to: "",
+    channel: "feed",
+    template: "admin-ui",
+    idempotency_key: `${ALERT_EVENT}:${key}:${value.raised_at ?? ""}`,
+    data: {
+      title: "BSV payment",
+      description: value.alert.message,
+    },
+  })
+}
+
+/** The cart and the order an alert is about, now or at an earlier try. */
+async function links(
+  app: AppContainer,
+  value: StoredValue
+): Promise<{ cart_id: string | null; order_id: string | null }> {
+  const found = await lookUp(app, value.alert.session_id).catch((error) => {
+    // An order that cannot be read is not the same as no order.
+    if (value.attempts < WITHOUT_ORDER_FROM) {
+      throw error
+    }
+
+    return undefined
+  })
+
+  return {
+    cart_id: found?.cart_id ?? value.cart_id ?? null,
+    order_id: found?.order_id ?? value.order_id ?? null,
+  }
+}
+
+/** Sends an alert's event. */
+async function emit(app: AppContainer, value: StoredValue): Promise<void> {
+  const { alert } = value
+  const bus = app.resolve(Modules.EVENT_BUS) as {
+    emit(message: { name: string; data: unknown }): Promise<void>
+  }
+
+  await bus.emit({
+    name: ALERT_EVENT,
+    data: {
+      provider_id: value.provider,
+      kind: alert.kind,
+      address: alert.address,
+      satoshis: alert.satoshis,
+      txid: alert.txid,
+      cart_id: value.cart_id ?? null,
+      order_id: value.order_id ?? null,
+      message: alert.message,
+    },
+  })
+}
+
 interface Query {
   graph(input: Record<string, unknown>): Promise<{ data: Record<string, any>[] }>
 }
 
-/** The cart and the order of a payment session, when they can be found. */
+/** The cart and the order of a payment session, when there are any. Throws when they cannot be read. */
 async function lookUp(
   app: AppContainer,
   sessionId: string | null | undefined
@@ -211,40 +283,36 @@ async function lookUp(
     return none
   }
 
-  try {
-    const query = app.resolve(ContainerRegistrationKeys.QUERY) as Query
-    const { data: sessions } = await query.graph({
-      entity: "payment_session",
-      fields: ["payment_collection_id"],
-      filters: { id: sessionId },
-    })
-    const collection = sessions[0]?.payment_collection_id
+  const query = app.resolve(ContainerRegistrationKeys.QUERY) as Query
+  const { data: sessions } = await query.graph({
+    entity: "payment_session",
+    fields: ["payment_collection_id"],
+    filters: { id: sessionId },
+  })
+  const collection = sessions[0]?.payment_collection_id
 
-    if (!collection) {
-      return none
-    }
-
-    const { data: carts } = await query.graph({
-      entity: "cart_payment_collection",
-      fields: ["cart_id"],
-      filters: { payment_collection_id: collection },
-    })
-    const cartId: string | null = carts[0]?.cart_id ?? null
-
-    if (!cartId) {
-      return none
-    }
-
-    const { data: orders } = await query.graph({
-      entity: "order_cart",
-      fields: ["order_id"],
-      filters: { cart_id: cartId },
-    })
-
-    return { cart_id: cartId, order_id: orders[0]?.order_id ?? null }
-  } catch {
+  if (!collection) {
     return none
   }
+
+  const { data: carts } = await query.graph({
+    entity: "cart_payment_collection",
+    fields: ["cart_id"],
+    filters: { payment_collection_id: collection },
+  })
+  const cartId: string | null = carts[0]?.cart_id ?? null
+
+  if (!cartId) {
+    return none
+  }
+
+  const { data: orders } = await query.graph({
+    entity: "order_cart",
+    fields: ["order_id"],
+    filters: { cart_id: cartId },
+  })
+
+  return { cart_id: cartId, order_id: orders[0]?.order_id ?? null }
 }
 
 /** The order of a payment session, as the BSV payments list in Admin links it. */

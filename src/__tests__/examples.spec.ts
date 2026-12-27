@@ -21,11 +21,11 @@ describe("examples/checkout-page.js", () => {
   it("has no manual price refresh: the amount is re-quoted when the countdown reaches 0", () => {
     expect(html).not.toContain('id="refresh"')
     expect(html).not.toContain("Refresh price")
-    expect(html).toContain("if (left <= 0 && requotedFor !== until) {")
+    expect(html).toContain("if (left <= 0 && Date.now() - requotedAt >= 15000) {")
   })
 
-  it("re-quotes at most once per quote deadline, and reloads the page when a re-quote fails", () => {
-    expect(html).toContain("requotedFor = until")
+  it("re-quotes at most every 15 seconds, and reloads the page when a re-quote fails", () => {
+    expect(html).toContain("requotedAt = Date.now()")
     expect(html).toMatch(/catch \{\s*location\.reload\(\)\s*\}/)
   })
 

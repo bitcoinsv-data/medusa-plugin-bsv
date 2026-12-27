@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.1.1
+
+No database migration is needed. The fixes also apply to existing checkouts and orders still waiting for a payment.
+
+- When the countdown reaches 0, the data services are asked first, and the amount is re-quoted only when nothing was received. If a payment is detected, or all of them fail, the quote is kept. Before, a payment sent in the last seconds could be judged at the new price.
+- On an underpaid order, another payment to the first address also counts, and the new address for the remainder then asks only for the amount still due. Before, that payment was listed under Multiple payments and the order stayed Awaiting. Payments already listed there are not counted after the update: check your orders marked Underpaid.
+- Payments could go undetected when the server was stopped, or no data service answered, at the end of the `watchDays` window. The address is now read once more when that time is over, up to 7 days later. It is also read again when the customer returns to the checkout.
+- New alert `canceled_order_paid`: a payment for a canceled order was received. Medusa records the payment on the order, and the order stays canceled.
+- The alert `paid_session_deleted` now also goes out when the payment session is deleted at the moment the payment is detected.
+- When an unconfirmed transaction is reverted or dropped, the customer can now pay again on the same address, and the new alert `payment_dropped` goes out. If the transaction confirms later, it counts as long as the order is still unpaid.
+- A payment is flagged Invalid only when the data services answer that it did not confirm in time. Before, a confirmed payment could be flagged when they did not answer.
+- New payments no longer get stuck on Awaiting when 100 earlier orders could not be placed.
+- An order is now also placed when the checkout page asks for the remainder of an underpayment before Medusa has handled that payment.
+- When Medusa could not place the order after the payment was captured, it canceled the payment and deleted the payment session, and the customer was asked to pay again. The plugin now refuses to cancel a captured payment, and tries to place the order again at the next run.
+- A failed database call could leave a confirmed payment not captured, or captured but missing from the order. The plugin now checks that Medusa recorded the payment, and tries again at the next run when it did not.
+- An alert that could not be stored is now raised again at the next run. When its notification in Medusa Admin could not be sent, it is sent again. Before, only the event was sent again.
+- The alert `order_not_placed` no longer shows "[object Object]" as the reason.
+- The payment session data is now stored again when it could not be stored the first time. Before, the checkout page and the order page could show an earlier status.
+- When an order or a payment session could not be read, it was treated as missing. It is now read again.
+- When WhatsOnChain or BananaBlocks answers with an error for an address, or does not include it, the next data service is asked. Before, the plugin treated this as no payment.
+- Incorrect rounding of partial payments could make the captured amount one cent off, and Medusa refuses a capture above the order total. The exact total is now captured.
+- An address with a settled underpayment is read as often as an unpaid one.
+- When the example page cannot load the cart at the start, it now tries again every 2 seconds. When the countdown reaches 0, it calls the re-quote route every 15 seconds until the amount is refreshed or a payment is detected. When a transaction was reverted or dropped, it shows the payment screen again with a notice. It shows a new amount at the next read of the cart, and no longer shows the address of a payment session that was deleted or canceled.
+
+If your storefront has its own copy of the example page, copy these changes from `examples/checkout-page.js`: updating the plugin does not change your storefront.
+
 ## 2.1.0
 
 No database migration is needed.

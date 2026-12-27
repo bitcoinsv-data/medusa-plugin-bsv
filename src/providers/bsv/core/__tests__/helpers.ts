@@ -38,11 +38,22 @@ export const buildRates = (price = BSV_PRICE) => ({
  * A stand-in for the reader's issuance check. `used` says what the services'
  * transaction history shows for an address (undefined: no service could
  * answer). Like the reader, it stops at the first address with no history.
+ * Its reads of an address answer that nothing was paid.
  */
 export const buildReader = (
   used: (address: string) => boolean | undefined = () => false,
   operator = "whatsonchain"
 ) => ({
+  beginRun: jest.fn(),
+  readAddresses: jest.fn(
+    async (watched: { address: string }[]) =>
+      new Map(
+        watched.map(({ address }) => [
+          address,
+          { outputs: [] as ObservedOutput[], reportedBy: [operator], complete: true },
+        ])
+      )
+  ),
   addressHistory: jest
     .fn()
     .mockImplementation(async (addresses: string[]) => {

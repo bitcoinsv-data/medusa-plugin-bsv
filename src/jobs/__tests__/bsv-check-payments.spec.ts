@@ -290,6 +290,28 @@ describe("bsv-check-payments job", () => {
     expect(depsOf("bsv_a").retiredXpubIds).toEqual([])
   })
 
+  it("does not give an earlier key to another provider when its payment session cannot be read for a moment", async () => {
+    const { container, paymentModule: payment } = containerWith(
+      paymentModule([
+        { resolve: PLUGIN, id: "a", options: { xpub: XPUB } },
+        { resolve: PLUGIN, id: "b", options: { xpub: THIRD_XPUB } },
+      ]),
+      { sessions: [{ id: "payses_old", provider_id: "pp_bsv_b" }] }
+    )
+
+    await mockStore.current!.insertAddress(oldRow())
+    payment.listPaymentSessions.mockRejectedValueOnce(new Error("deadlock detected"))
+    await bsvCheckPayments(container)
+
+    expect(depsOf("bsv_a").retiredXpubIds).toEqual([])
+    expect(await mockStore.current!.getWindow(`issuer:${OLD}`)).toBeUndefined()
+
+    ;(PaymentChecker as unknown as jest.Mock).mockClear()
+    await bsvCheckPayments(container)
+    expect(depsOf("bsv_b").retiredXpubIds).toEqual([OLD])
+    expect(depsOf("bsv_a").retiredXpubIds).toEqual([])
+  })
+
   it("gives a key whose session is gone to the first provider of its network, with no log line, matching by address", async () => {
     const { container, logger } = containerWith(
       paymentModule([

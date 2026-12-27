@@ -45,6 +45,7 @@ describe("ChainReader with WhatsOnChain", () => {
     expect(result.get(A1)).toEqual({
       outputs: [{ txid: TXID, vout: 0, satoshis: 1_250_000_420, height: 575191 }],
       reportedBy: ["whatsonchain"],
+      complete: true,
     })
     expect(calls.map((call) => call.url)).toEqual([
       `${WOC}/addresses/history/all`,
@@ -334,6 +335,39 @@ describe("BananaBlocks rules", () => {
     expect(calls.some((call) => call.url === `${BB}/bsv/main/txs`)).toBe(false)
     expect(result.get(A1)!.reportedBy).toEqual(["bananablocks", "bitails"])
     expect(result.get(A1)!.outputs).toHaveLength(1)
+  })
+
+  it.each([
+    [
+      "answers one half with an error",
+      { ...history(A1), unconfirmed: { result: null, error: "Failed to get History data" } },
+    ],
+    ["leaves the address out", history(A2)],
+  ])("asks the next service when one %s: that is not an answer that nothing was paid", async (_name, entry) => {
+    const { fetch } = mockFetch({
+      [`${WOC}/addresses/history/all`]: () => ({ body: [entry] }),
+      [`${BB}/bsv/main/addresses/history/all`]: () => ({
+        body: [history(A1, [], [{ tx_hash: "bb".repeat(32) }])],
+      }),
+      [`${BB}/bsv/main/txs`]: () => ({
+        body: [tx("bb".repeat(32), [{ n: 0, sats: 700, script: A1_SCRIPT }])],
+      }),
+    })
+    const { reader: r } = reader({ providers: [...all3], fetch })
+
+    expect((await r.readAddresses(watch)).get(A1)).toEqual({
+      outputs: [{ txid: "bb".repeat(32), vout: 0, satoshis: 700, height: null }],
+      reportedBy: ["whatsonchain", "bananablocks"],
+      complete: true,
+    })
+
+    const alone = reader({ providers: [all3[0]], fetch })
+
+    expect((await alone.reader.readAddresses(watch)).get(A1)).toEqual({
+      outputs: [],
+      reportedBy: ["whatsonchain"],
+      complete: false,
+    })
   })
 
   it("a failing bulk transaction call falls back to single reads on the same service", async () => {

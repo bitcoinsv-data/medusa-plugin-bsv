@@ -1,7 +1,10 @@
 import {
   ACTIVE_GRACE_MS,
+  LAST_READ_MS,
+  AddressChange,
   AddressPatch,
   AddressRow,
+  AnnounceTimes,
   BsvStore,
   OutputRow,
   PENDING_ALERT,
@@ -86,7 +89,33 @@ export class MemoryStore implements BsvStore {
       .map((row) => ({ ...row }))
   }
 
+  async updateAddresses(changes: AddressChange[], late: string[] = []) {
+    if (!changes.every(({ address, guard }) => this.allows(address, guard))) {
+      return false
+    }
+
+    for (const { address, patch } of changes) {
+      Object.assign(this.addresses.get(address)!, patch)
+    }
+
+    for (const id of late) {
+      await this.setOutputKind(id, "late")
+    }
+
+    return true
+  }
+
   async updateAddress(address: string, patch: AddressPatch, guard: UpdateGuard = {}) {
+    if (!this.allows(address, guard)) {
+      return false
+    }
+
+    Object.assign(this.addresses.get(address)!, patch)
+
+    return true
+  }
+
+  private allows(address: string, guard: UpdateGuard = {}) {
     const row = this.addresses.get(address)
 
     if (!row) {
@@ -97,11 +126,17 @@ export class MemoryStore implements BsvStore {
       return false
     }
 
-    if (guard.notSettled && row.settled_at !== null) {
+    if (guard.status !== undefined && row.status !== guard.status) {
       return false
     }
 
-    Object.assign(row, patch)
+    if (guard.settledAt !== undefined && row.settled_at !== guard.settledAt) {
+      return false
+    }
+
+    if (guard.observedSeq !== undefined && row.observed_seq !== guard.observedSeq) {
+      return false
+    }
 
     return true
   }
@@ -129,10 +164,10 @@ export class MemoryStore implements BsvStore {
     }
   }
 
-  async setOutputKind(id: string, kind: OutputRow["kind"]) {
+  async setOutputKind(id: string, kind: OutputRow["kind"], from: OutputRow["kind"] = "counted") {
     const output = this.outputs.get(id)
 
-    if (output && output.kind === "counted") {
+    if (output && output.kind === from) {
       output.kind = kind
     }
   }
@@ -145,21 +180,34 @@ export class MemoryStore implements BsvStore {
   }
 
   async dueAddresses(now: number, limit: number, xpubIds: string[]) {
+    const watched = (row: AddressRow) => row.watch_until > now || row.status === "in_progress"
+
     return [...this.addresses.values()]
       .filter(
         (row) =>
           row.next_check_at <= now &&
-          (row.watch_until > now || row.status === "in_progress") &&
+          (watched(row) ||
+            (row.watch_until > now - LAST_READ_MS &&
+              (row.last_checked_at === null || row.last_checked_at < row.watch_until))) &&
           xpubIds.includes(row.xpub_id)
       )
-      .sort((a, b) => a.next_check_at - b.next_check_at)
+      .sort((a, b) => Number(watched(b)) - Number(watched(a)) || a.next_check_at - b.next_check_at)
       .slice(0, limit)
       .map((row) => ({ ...row }))
   }
 
-  async unappliedAddresses(limit: number, xpubIds: string[]) {
+  async unappliedAddresses(limit: number, xpubIds: string[], times: AnnounceTimes) {
     return [...this.addresses.values()]
-      .filter((row) => row.observed_seq > row.applied_seq && xpubIds.includes(row.xpub_id))
+      .filter(
+        (row) =>
+          row.observed_seq > row.applied_seq &&
+          xpubIds.includes(row.xpub_id) &&
+          (row.last_emitted_at === null ||
+            row.observed_at === null ||
+            row.observed_at >= times.eagerSince ||
+            (row.observed_at >= times.giveUpBefore && row.last_emitted_at <= times.againBefore))
+      )
+      .sort((a, b) => (a.last_emitted_at ?? -Infinity) - (b.last_emitted_at ?? -Infinity) || 0)
       .slice(0, limit)
       .map((row) => ({ ...row }))
   }
@@ -186,7 +234,7 @@ export class MemoryStore implements BsvStore {
       .filter((row) => {
         const outputs = [...this.outputs.values()].filter((output) => output.address === row.id)
 
-        if (!outputs.some((output) => output.kind !== "before_issue")) {
+        if (!outputs.some((output) => output.kind === "counted" || output.kind === "late")) {
           return false
         }
 

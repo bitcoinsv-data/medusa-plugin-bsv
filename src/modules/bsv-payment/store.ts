@@ -100,8 +100,31 @@ export interface StoredAlert {
 export interface UpdateGuard {
   /** Only write if the quote was not changed meanwhile. */
   quoteVersion?: number
-  /** Only write while the row is not settled. */
-  notSettled?: boolean
+  /** Only write while the row has this status. */
+  status?: AddressStatus
+  /** Only write while the row is settled since this time. */
+  settledAt?: number
+  /** Only write if no other run recorded a change meanwhile. */
+  observedSeq?: number
+}
+
+/** One of several addresses that change together. */
+export interface AddressChange {
+  address: string
+  patch: AddressPatch
+  guard?: UpdateGuard
+}
+
+/**
+ * When a row Medusa has not finished with is announced again: at every run
+ * while it was seen after `eagerSince`, then when its last announcement is
+ * from before `againBefore`, and no more once it was seen before
+ * `giveUpBefore`. A row that was never announced is always due.
+ */
+export interface AnnounceTimes {
+  eagerSince: number
+  againBefore: number
+  giveUpBefore: number
 }
 
 export interface BsvStore {
@@ -125,6 +148,11 @@ export interface BsvStore {
     guard?: UpdateGuard
   ): Promise<boolean>
   /**
+   * Makes all of these changes, or none when one of the rows is not as its
+   * guard expects. The counted outputs in `late` are set aside with them.
+   */
+  updateAddresses(changes: AddressChange[], late?: string[]): Promise<boolean>
+  /**
    * Records an output once. `inserted` is false when the output was already
    * recorded, and `owner` is then the address that owns it.
    */
@@ -135,15 +163,18 @@ export interface BsvStore {
    * gate uses it on rows that are not settled, to follow a reorg.
    */
   setOutputHeight(id: string, height: number | null, options?: { overwrite?: boolean }): Promise<void>
-  /** Moves a counted output to another ledger kind, once. */
-  setOutputKind(id: string, kind: OutputKind): Promise<void>
+  /** Moves an output to another ledger kind, only while it has the kind `from` (`counted` by default). */
+  setOutputKind(id: string, kind: OutputKind, from?: OutputKind): Promise<void>
   listOutputs(addresses: string[]): Promise<OutputRow[]>
   /**
    * Rows of these keys due for a read: inside their watch window, or with a
-   * payment being confirmed, whatever the window says.
+   * payment being confirmed, whatever the window says. After them the rows
+   * whose window ended less than `LAST_READ_MS` ago and that were not read
+   * since: the last read of a window comes after its end.
    */
   dueAddresses(now: number, limit: number, xpubIds: string[]): Promise<AddressRow[]>
-  unappliedAddresses(limit: number, xpubIds: string[]): Promise<AddressRow[]>
+  /** Rows of these keys to announce to Medusa now, the longest waiting first. */
+  unappliedAddresses(limit: number, xpubIds: string[], times: AnnounceTimes): Promise<AddressRow[]>
   /** Every wallet key that has addresses. */
   xpubIds(): Promise<string[]>
   /** One address of a key and the payment session it was handed out for. */
@@ -207,10 +238,15 @@ export interface Connection {
     sql: string,
     bindings?: readonly unknown[]
   ): Promise<{ rows?: Record<string, unknown>[] }>
+  /** Runs the work in one database transaction, undone when it throws. */
+  transaction<T>(work: (transaction: Pick<Connection, "raw">) => Promise<T>): Promise<T>
 }
 
 /** A new address is still followed by the live line this long after its quote ended. */
 export const ACTIVE_GRACE_MS = 60_000
+
+/** The last read of an address may come this long (7 days) after its window ended, when the server was off. */
+export const LAST_READ_MS = 7 * 24 * 60 * 60 * 1000
 
 const TIME_COLUMNS = new Set([
   "issued_at",
@@ -360,7 +396,7 @@ const RECEIVED_STATUSES: Record<Exclude<ReceivedStatus, "all">, string[]> = {
 function receivedWhere(filter: ReceivedFilter): { sql: string; bindings: unknown[] } {
   const parts = [
     "a.deleted_at IS NULL",
-    "EXISTS (SELECT 1 FROM bsv_payment_output o WHERE o.address = a.id AND o.kind <> 'before_issue')",
+    "EXISTS (SELECT 1 FROM bsv_payment_output o WHERE o.address = a.id AND o.kind IN ('counted', 'late'))",
   ]
   const bindings: unknown[] = []
   const statuses = filter.status && filter.status !== "all" ? RECEIVED_STATUSES[filter.status] : undefined
@@ -406,8 +442,8 @@ function receivedWhere(filter: ReceivedFilter): { sql: string; bindings: unknown
 export class PgStore implements BsvStore {
   constructor(private readonly db: Connection) {}
 
-  private async rows(sql: string, bindings: unknown[] = []) {
-    const result = await this.db.raw(sql, bindings)
+  private async rows(sql: string, bindings: unknown[] = [], db: Pick<Connection, "raw"> = this.db) {
+    const result = await db.raw(sql, bindings)
 
     return result.rows ?? []
   }
@@ -496,10 +532,37 @@ export class PgStore implements BsvStore {
     return rows.map(toAddressRow)
   }
 
+  async updateAddresses(changes: AddressChange[], late: string[] = []): Promise<boolean> {
+    const refused = new Error("An address is not as expected")
+
+    try {
+      return await this.db.transaction(async (transaction) => {
+        for (const { address, patch, guard } of changes) {
+          if (!(await this.updateAddress(address, patch, guard, transaction))) {
+            throw refused
+          }
+        }
+
+        for (const id of late) {
+          await this.setOutputKind(id, "late", "counted", transaction)
+        }
+
+        return true
+      })
+    } catch (error) {
+      if (error === refused) {
+        return false
+      }
+
+      throw error
+    }
+  }
+
   async updateAddress(
     address: string,
     patch: AddressPatch,
-    guard: UpdateGuard = {}
+    guard: UpdateGuard = {},
+    db?: Pick<Connection, "raw">
   ): Promise<boolean> {
     const columns = Object.keys(patch).filter((column) => {
       if (!PATCH_COLUMNS.has(column)) {
@@ -525,14 +588,26 @@ export class PgStore implements BsvStore {
       bindings.push(guard.quoteVersion)
     }
 
-    if (guard.notSettled) {
-      where += " AND settled_at IS NULL"
+    if (guard.status !== undefined) {
+      where += " AND status = ?"
+      bindings.push(guard.status)
+    }
+
+    if (guard.settledAt !== undefined) {
+      where += " AND settled_at = ?"
+      bindings.push(new Date(guard.settledAt))
+    }
+
+    if (guard.observedSeq !== undefined) {
+      where += " AND observed_seq = ?"
+      bindings.push(guard.observedSeq)
     }
 
     const rows = await this.rows(
       `UPDATE bsv_payment_address SET ${sets.join(", ")}, updated_at = now()
        WHERE ${where} RETURNING id`,
-      bindings
+      bindings,
+      db
     )
 
     return rows.length === 1
@@ -586,11 +661,17 @@ export class PgStore implements BsvStore {
     )
   }
 
-  async setOutputKind(id: string, kind: OutputKind): Promise<void> {
+  async setOutputKind(
+    id: string,
+    kind: OutputKind,
+    from: OutputKind = "counted",
+    db?: Pick<Connection, "raw">
+  ): Promise<void> {
     await this.rows(
       `UPDATE bsv_payment_output SET kind = ?, updated_at = now()
-       WHERE id = ? AND kind = 'counted'`,
-      [kind, id]
+       WHERE id = ? AND kind = ?`,
+      [kind, id, from],
+      db
     )
   }
 
@@ -615,16 +696,29 @@ export class PgStore implements BsvStore {
 
     const rows = await this.rows(
       `SELECT * FROM bsv_payment_address
-       WHERE next_check_at <= ? AND (watch_until > ? OR status = 'in_progress')
+       WHERE next_check_at <= ?
+         AND (watch_until > ? OR status = 'in_progress'
+           OR (watch_until > ? AND (last_checked_at IS NULL OR last_checked_at < watch_until)))
          AND deleted_at IS NULL AND xpub_id IN (${placeholders(xpubIds.length)})
-       ORDER BY next_check_at LIMIT ?`,
-      [new Date(now), new Date(now), ...xpubIds, limit]
+       ORDER BY (watch_until > ? OR status = 'in_progress') DESC, next_check_at LIMIT ?`,
+      [
+        new Date(now),
+        new Date(now),
+        new Date(now - LAST_READ_MS),
+        ...xpubIds,
+        new Date(now),
+        limit,
+      ]
     )
 
     return rows.map(toAddressRow)
   }
 
-  async unappliedAddresses(limit: number, xpubIds: string[]): Promise<AddressRow[]> {
+  async unappliedAddresses(
+    limit: number,
+    xpubIds: string[],
+    times: AnnounceTimes
+  ): Promise<AddressRow[]> {
     if (!xpubIds.length) {
       return []
     }
@@ -633,8 +727,16 @@ export class PgStore implements BsvStore {
       `SELECT * FROM bsv_payment_address
        WHERE observed_seq > applied_seq AND deleted_at IS NULL
          AND xpub_id IN (${placeholders(xpubIds.length)})
+         AND (last_emitted_at IS NULL OR observed_at IS NULL OR observed_at >= ?
+           OR (observed_at >= ? AND last_emitted_at <= ?))
        ORDER BY last_emitted_at NULLS FIRST LIMIT ?`,
-      [...xpubIds, limit]
+      [
+        ...xpubIds,
+        new Date(times.eagerSince),
+        new Date(times.giveUpBefore),
+        new Date(times.againBefore),
+        limit,
+      ]
     )
 
     return rows.map(toAddressRow)

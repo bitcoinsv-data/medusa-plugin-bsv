@@ -6,12 +6,16 @@
  *     WITH AMOUNT switch to a QR of the plain address, "Open in wallet", and
  *     the plain address and amount with copy-to-clipboard buttons
  *   - price lock countdown; on expiry the amount is re-quoted through the
- *     plugin's store route, keeping the address. A re-quote that fails
+ *     plugin's store route, keeping the address. While the route keeps the old
+ *     quote, the page asks again every 15 seconds. A re-quote that fails
  *     reloads the page
  *   - the cart is read in one loop, every 2 seconds until a payment is seen
  *     and every 30 seconds after that, also after a failed read: the first
  *     sighting of a payment switches to the receipt screen, later reads
- *     advance the confirmation count
+ *     advance the confirmation count. A new amount or address shows at the
+ *     next read, and when the cart has no BSV session any more the page
+ *     reloads, so the old address does not stay on screen
+ *   - a transaction that was reverted or dropped brings the payment screen back
  *   - the receipt shows what was sent (BSV, and fiat at the quoted rate)
  *     against what was due, and any shortfall or excess
  *   - an underpayment is flagged as partial; once it confirms, the remainder
@@ -229,6 +233,7 @@ const page = (publishableKey) => `<!doctype html>
         <div class="header-row"><span>Paid amount</span><span id="paid-bsv">-</span></div>
         <div class="header-row"><span>Remaining amount</span><span id="remaining-bsv">-</span></div>
       </div>
+      <div class="err hidden" id="dropped">Your previous transaction was reverted or dropped and did not settle this order. Use the payment details below to try again.</div>
       <div class="body">
         <div class="qr-block">
           <p class="section-title">Scan</p>
@@ -310,9 +315,13 @@ const page = (publishableKey) => `<!doctype html>
   let pollTimer = null
   let pollRun = 0
   let placedOrder = null
-  let payingRemainder = false
-  // The quote deadline the page has already asked a new price for.
-  let requotedFor = null
+  // The address of the last payment the store reported.
+  let paidAddress = null
+  // When the page last asked for a new price, and how many answers it got.
+  let requotedAt = 0
+  let requotes = 0
+  // What the payment screen shows.
+  let drawn = ""
   // The QR shows the payment link with the amount until the shopper picks the plain address.
   let qrWithAmount = true
 
@@ -327,9 +336,12 @@ const page = (publishableKey) => `<!doctype html>
     return cart
   }
 
+  const NO_SESSION = "No BSV session on this cart."
+
+  // A canceled session takes no payment any more.
   const findSession = () =>
     (cart.payment_collection?.payment_sessions ?? []).find((s) =>
-      s.provider_id.startsWith("pp_bsv_")
+      s.provider_id.startsWith("pp_bsv_") && !s.data.canceled_at
     )
 
   // The plugin's price refresh: re-quotes the active address, or hands out the
@@ -341,7 +353,9 @@ const page = (publishableKey) => `<!doctype html>
     )
     if (!res.ok) throw new Error("Re-quote failed with " + res.status)
     const { payment_session } = await res.json()
+    if (payment_session.data.canceled_at) throw new Error(NO_SESSION)
     session = { ...session, ...payment_session }
+    requotes++
     return session
   }
 
@@ -371,8 +385,11 @@ const page = (publishableKey) => `<!doctype html>
     return value.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits }) + " " + currency
   }
 
+  const quoteOf = (d) => [d.address, d.expected_satoshis, d.fiat_amount, d.price_locked_until].join()
+
   const renderPayment = () => {
     const d = session.data
+    drawn = quoteOf(d)
     const currency = String(d.currency_code).toUpperCase()
     const amount = bsv(d.expected_satoshis)
     const uri = d.payment_uri
@@ -389,6 +406,10 @@ const page = (publishableKey) => `<!doctype html>
     } else {
       $("paid-rows").classList.add("hidden")
     }
+
+    // The payment to this address, or the one the order was placed for, is no longer there.
+    const dropped = d.address === paidAddress || (cart.completed_at && !(d.paid_fiat > 0))
+    $("dropped").classList.toggle("hidden", !dropped)
 
     $("address").value = d.address
     $("amount").value = amount
@@ -423,16 +444,17 @@ const page = (publishableKey) => `<!doctype html>
     renderQr()
   })
 
-  // At 00:00 the amount is re-quoted once per quote deadline: a re-quote that
-  // returns the same deadline (the server kept the quote) does not start another.
+  // At 00:00 the amount is re-quoted. The server keeps the old quote while it
+  // sees a payment for it, or cannot check for one: the page then asks again
+  // every 15 seconds.
   const startTimer = (until) => {
     clearInterval(timer)
     const tick = async () => {
       const left = Math.max(Math.floor((until - Date.now()) / 1000), 0)
       $("time-left").textContent =
         String(Math.floor(left / 60)).padStart(2, "0") + ":" + String(left % 60).padStart(2, "0")
-      if (left <= 0 && requotedFor !== until) {
-        requotedFor = until
+      if (left <= 0 && Date.now() - requotedAt >= 15000) {
+        requotedAt = Date.now()
         clearInterval(timer)
         await refresh()
       }
@@ -531,13 +553,20 @@ const page = (publishableKey) => `<!doctype html>
         : "Seen on the network, waiting for confirmation"
   }
 
+  const shown = (id) => !$(id).classList.contains("hidden")
+
+  // Back to the payment screen: for the remainder of a short payment, or when
+  // the network dropped the payment.
+  const payAgain = () => {
+    $("receipt").classList.add("hidden")
+    $("payment").classList.remove("hidden")
+    renderPayment()
+  }
+
   $("pay-remaining").addEventListener("click", async () => {
     try {
       await requote()
-      payingRemainder = true
-      $("receipt").classList.add("hidden")
-      $("payment").classList.remove("hidden")
-      renderPayment()
+      payAgain()
       startPolling()
     } catch (error) {
       showError(error.message)
@@ -566,14 +595,25 @@ const page = (publishableKey) => `<!doctype html>
     const poll = async () => {
       let stop = false
       try {
+        const before = requotes
         await fetchCart()
-        session = findSession()
+        // A read that was on its way when a new price came is older than that price.
+        if (before === requotes) session = findSession()
+        if (!session) {
+          location.reload()
+          return
+        }
         const d = session.data
         // Never "Transaction confirmed" before a block, even for a session saved with 0.
         FINAL_CONFIRMATIONS = Math.max(1, d.required_confirmations ?? 2)
-        if (d.payment_status !== 0) payingRemainder = false
-        seen = d.payment_status !== 0 || (Boolean(cart.completed_at) && !payingRemainder)
-        if (seen) {
+        // A dropped payment brings the payment screen back. A short payment
+        // keeps its receipt, with the button that pays the remainder.
+        const offered = $("receipt").classList.contains("is-short") && shown("pay-remaining")
+        if (d.payment_status === 0 && shown("receipt") && !offered) payAgain()
+        if (d.payment_status === 0 && shown("payment") && quoteOf(d) !== drawn) renderPayment()
+        seen = d.payment_status !== 0 || shown("receipt")
+        if (d.payment_status !== 0) {
+          paidAddress = d.address
           clearInterval(timer)
           await showReceipt({
             txid: d.txid,
@@ -581,7 +621,7 @@ const page = (publishableKey) => `<!doctype html>
             value: sentSatoshis(d),
           })
         }
-        if (cart.completed_at && !d.underpaid && !placedOrder) {
+        if (cart.completed_at && d.payment_status !== 0 && !d.underpaid && !placedOrder) {
           placedOrder = await completeCart()
           if (STOREFRONT_URL) {
             stop = true
@@ -641,15 +681,17 @@ const page = (publishableKey) => `<!doctype html>
     $("error").classList.remove("hidden")
   }
 
-  ;(async () => {
+  // Tried again every 2 seconds until it works, like the reads that follow.
+  const boot = async () => {
     try {
       await fetchCart()
       session = findSession()
-      if (!session) throw new Error("No BSV session on this cart.")
+      if (!session) throw new Error(NO_SESSION)
+      $("error").classList.add("hidden")
 
       // Reloaded after paying: show the receipt from the stored session data.
       const d = session.data
-      if (cart.completed_at || d.payment_status !== 0) {
+      if (d.payment_status !== 0) {
         FINAL_CONFIRMATIONS = Math.max(1, d.required_confirmations ?? 2)
         await showReceipt({
           txid: d.txid,
@@ -664,8 +706,11 @@ const page = (publishableKey) => `<!doctype html>
       startPolling()
     } catch (error) {
       showError(error.message)
+      setTimeout(boot, 2000)
     }
-  })()
+  }
+
+  boot()
 </script>
 </body>
 </html>`

@@ -1341,6 +1341,25 @@ describe("BsvProviderService", () => {
       expect((await store.getAddress(addressAt(0)))!.session_id).toBe("payses_1")
     })
 
+    it("credits a short payment whose session already shows the address for the remainder", async () => {
+      const { provider, store, container } = buildProvider()
+
+      // The page asked for the remainder before Medusa had handled the first payment.
+      await seed(
+        store,
+        settledRow({ paid_satoshis: 40_000, paid_fiat: 40, observed_seq: 1 }),
+        row({ id: NEXT(), derivation_index: 1, sequence_no: 1, fiat_amount: 60, expected_satoshis: 60_000 })
+      )
+      container.paymentSessionService.list.mockImplementation(async (filter: any) =>
+        filter.data.address === NEXT() ? [{ id: "payses_1", data: { address: NEXT() } }] : []
+      )
+
+      const result = await provider.getWebhookActionAndData(event())
+
+      expect(result.action).toEqual(PaymentActions.PENDING_AUTHORIZATION)
+      expect((await store.getAddress(addressAt(0)))!.session_id).toBe("payses_1")
+    })
+
     it("links nothing, with no line, when only another session carries the address", async () => {
       const { provider, store, container } = buildProvider()
 

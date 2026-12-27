@@ -234,7 +234,7 @@ describe("M4: alerts", () => {
     expect(bus.emit).toHaveBeenCalledTimes(2)
   })
 
-  it("sends no admin feed notification", async () => {
+  it("sends the event and one notification for Medusa Admin", async () => {
     const { store, logger, bus, notifications } = setup()
 
     await raiseAlert(
@@ -242,7 +242,7 @@ describe("M4: alerts", () => {
       alert
     )
 
-    expect(notifications.createNotifications).not.toHaveBeenCalled()
+    expect(notifications.createNotifications).toHaveBeenCalledTimes(1)
     expect(bus.emit).toHaveBeenCalledTimes(1)
   })
 

@@ -157,7 +157,7 @@ async function describe(
     list.push({
       address: row.id,
       session_id: session,
-      txid: row.txid ?? outputs.find((output) => output.address === row.id && output.kind !== "before_issue")?.txid ?? null,
+      txid: row.txid ?? outputs.find((output) => output.address === row.id && (output.kind === "counted" || output.kind === "late"))?.txid ?? null,
       order_id: order?.order_id ?? null,
       order_display_id: order?.display_id ?? null,
       currency_code: row.currency_code,

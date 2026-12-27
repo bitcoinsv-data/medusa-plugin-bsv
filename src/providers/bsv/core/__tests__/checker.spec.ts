@@ -49,7 +49,11 @@ function setup(
 
       for (const item of watched) {
         if (observed[item.address]) {
-          result.set(item.address, { outputs: observed[item.address], reportedBy: ["whatsonchain"] })
+          result.set(item.address, {
+            outputs: observed[item.address],
+            reportedBy: ["whatsonchain"],
+            complete: true,
+          })
         }
       }
 
@@ -225,6 +229,7 @@ describe("PaymentChecker", () => {
           status: "canceled",
           canceled_at: NOW - 1e6,
           watch_until: NOW - 1,
+          last_checked_at: NOW,
         })
       )
       await checker().run()
@@ -721,7 +726,7 @@ describe("PaymentChecker", () => {
       expect(await store.hasAlert(`late_payment:${A0()}:txL2`)).toBe(true)
     })
 
-    it("raises nothing for late money when the money counted before the cancel reached the amount", async () => {
+    it("raises Paid late too for a payment counted while the session was being canceled", async () => {
       const { store, checker, logger, clock } = setup({
         [A0()]: [output("txA", 0, 1_000_000, null), output("txL", 0, 5_000, null)],
       })
@@ -732,9 +737,9 @@ describe("PaymentChecker", () => {
       clock.now += 15_000
       await checker().run()
 
-      expect((await store.listOutputs([A0()])).find((output) => output.txid === "txL")!.kind).toBe("late")
-      expect(lateLines(logger)).toEqual([])
-      expect(await store.hasAlert("late_payment:")).toBe(false)
+      expect((await store.listOutputs([A0()])).map((output) => output.kind)).toEqual(["late", "late"])
+      expect(lateLines(logger)).toHaveLength(1)
+      expect(await store.hasAlert(`late_payment:${A0()}:txA`)).toBe(true)
     })
   })
 
